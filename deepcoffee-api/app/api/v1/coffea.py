@@ -419,6 +419,21 @@ async def post_message(
 
     attachments = [a.model_dump(exclude_none=True) for a in payload.attachments]
 
+    # 「问 AI」上下文插槽：从冲煮记录详情进入时，把该记录（连同它的豆卡）设为会话的
+    # active 实体，本轮起冲煮教练即拿到这条记录的全量参数（含分段注水 / 评分 / 备注）。
+    # 归属校验：不是本人的记录直接忽略，不报错（避免探测他人记录 id）。
+    if payload.brew_record_id:
+        ctx_brew = await brew_record_repository.get(session, user_id=user.id, record_id=payload.brew_record_id)
+        if ctx_brew is not None:
+            coffea_session_repository.apply_state_updates(
+                cs,
+                {
+                    "active_brew_id": ctx_brew.id,
+                    "active_recipe_id": ctx_brew.id,
+                    "active_bean_id": ctx_brew.bean_card_id,
+                },
+            )
+
     # 水合该用户自己的上下文：一次查询，既喂调度器（让路由更准）又选出 active 实体（喂冲煮教练）。
     # 隐私：只发该用户本人的消息 / 会话状态 / 豆·记录·器具，绝不带其他用户数据。
     state = cs.state or {}

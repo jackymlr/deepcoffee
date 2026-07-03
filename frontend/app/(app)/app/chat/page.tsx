@@ -4,7 +4,7 @@ import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import {
   Send, AlertTriangle, AlertCircle, CheckCircle2, Clock,
-  X, Globe, Square, Plus, Trash2,
+  X, Globe, Square, Plus, Trash2, MessageSquare,
 } from 'lucide-react'
 import { confirmBean, getBeans, getBeanEntityCatalog } from '@/lib/api/beans'
 import {
@@ -20,7 +20,7 @@ import { entityCatalogOptions, beanFieldSuggestions, type BeanFieldSuggestions }
 
 const EMPTY_BEAN_SUGGESTIONS: BeanFieldSuggestions = { processes: [], origins: [], varietals: [], roasters: [] }
 import { softValidate, type FieldKind } from '@/lib/validate'
-import { confirmBrew } from '@/lib/api/records'
+import { confirmBrew, getRecord } from '@/lib/api/records'
 import {
   sendCoffeaMessage,
   getCoffeaSession,
@@ -1054,7 +1054,7 @@ function persistTurns(key: string, sessionId: string | null, turns: ChatTurn[]) 
   } catch { /* 存储满 / 隐私模式：静默放弃持久化 */ }
 }
 
-function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedBeanId: string | null }) {
+function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string | null; linkedBeanId: string | null; linkedBrewId: string | null }) {
   // 向导入口：记录（?new=1）/ 豆卡（?new=bean）。向导不载历史、AI 先开口，但对话仍并入同一条会话。
   const isBrew = newMode === '1'
   const isBean = newMode === 'bean'
@@ -1070,6 +1070,9 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
   // 历史窗口：只渲染最近 visibleCount 条,更早的滚到顶/点按钮再展开
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MSGS)
   const msgsRef = useRef<HTMLDivElement>(null)
+  const chatRootRef = useRef<HTMLDivElement>(null)
+  // 手机键盘弹出时聊天根容器应钉住的高度（px）；null = 键盘未弹出，用默认 h-full。
+  const [pinnedHeight, setPinnedHeight] = useState<number | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const abortRef = useRef<AbortController | null>(null)
@@ -1080,9 +1083,57 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
   const cachePaintedRef = useRef(false)
   const interactedRef = useRef(false)
 
+  // 「问 AI」讨论上下文：从冲煮记录详情带入，随下一条消息发给后端写进会话（AI 即拿到该记录全量参数）。
+  // 详情拉取只为显示豆名/日期；拉不到也不阻断——id 照常随消息发送，归属校验在后端。
+  const [brewContext, setBrewContext] = useState<{ id: string; label: string } | null>(null)
+  const brewContextRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!linkedBrewId || isWizard) return
+    brewContextRef.current = linkedBrewId
+    let cancelled = false
+    getRecord(linkedBrewId, getToken())
+      .then(r => {
+        if (cancelled || !r) return
+        const date = r.created_at.slice(5, 10).replace('-', '/')
+        setBrewContext({ id: r.id, label: `${date} ${r.bean_name ?? '未命名记录'}` })
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [linkedBrewId, isWizard])
+
   // 缓存 key 优先从本地 token 解 uid（同步可得，不等 /me），profile 仅作兜底
   const [tokenUid, setTokenUid] = useState<string | null>(null)
   useEffect(() => { setTokenUid(uidFromToken(getToken())) }, [])
+
+  // 手机键盘弹出/收起时同步聊天容器高度：iOS 键盘不收缩布局视口，而是把整页
+  //（连输入框一起）顶出可见区、任由手指拖动。对策：键盘打开时把根容器高度钉到
+  // 键盘上方的可见高度、并把页面滚动锁回顶部；输入框因此始终贴在键盘上方不动。
+  // 桌面 / Android（interactive-widget 已收缩视口）下高度差近乎为零，不会触发。
+  useEffect(() => {
+    const vv = window.visualViewport
+    if (!vv) return
+    const update = () => {
+      const keyboardOpen = window.innerHeight - vv.height > 80
+      if (!keyboardOpen) {
+        setPinnedHeight(null)
+        return
+      }
+      window.scrollTo(0, 0)
+      const top = chatRootRef.current?.getBoundingClientRect().top ?? 0
+      setPinnedHeight(Math.max(240, vv.height - top))
+      // 高度骤减会把最后一条消息裁掉；原本就停在底部附近时自动跟到底。
+      const el = msgsRef.current
+      if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 120) {
+        requestAnimationFrame(() => { el.scrollTop = el.scrollHeight })
+      }
+    }
+    vv.addEventListener('resize', update)
+    vv.addEventListener('scroll', update)
+    return () => {
+      vv.removeEventListener('resize', update)
+      vv.removeEventListener('scroll', update)
+    }
+  }, [])
   const cacheUid = tokenUid ?? profile?.id ?? null
   const storageKey = cacheUid ? chatStorageKey(cacheUid) : null
 
@@ -1220,13 +1271,25 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
     // 自动超时：网络卡住/请求丢失时别让界面永久转圈（区别于用户手动「停止」）。
     // 带图轮要走视觉模型（较慢），给足时间，避免后端其实成功了前端却先判超时。
     const timeout = setTimeout(() => controller.abort(new DOMException('timeout', 'TimeoutError')), 150_000)
+    const ctxBrewId = brewContextRef.current
     try {
       const res = await sendCoffeaMessage(
-        { message: t, session_id: sessionId, attachments, ...(isBean ? { mode: 'bean_create' as const } : {}) },
+        {
+          message: t,
+          session_id: sessionId,
+          attachments,
+          ...(isBean ? { mode: 'bean_create' as const } : {}),
+          ...(ctxBrewId ? { brew_record_id: ctxBrewId } : {}),
+        },
         getToken(),
         controller.signal,
       )
       setSessionId(res.session_id)
+      // 上下文已写入服务端会话，后续消息不必再带；提示条使命完成即收起。
+      if (ctxBrewId) {
+        brewContextRef.current = null
+        setBrewContext(null)
+      }
 
       // reply 是后端组装好的主回复；results 只作为动作明细展示，不再由前端决定主气泡正文。
       const hasResultContent = res.results.some(
@@ -1312,7 +1375,11 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
   }
 
   return (
-    <div className="flex flex-col h-full">
+    <div
+      ref={chatRootRef}
+      className="flex flex-col h-full"
+      style={pinnedHeight != null ? { height: pinnedHeight } : undefined}
+    >
       <div
         ref={msgsRef}
         onScroll={() => {
@@ -1481,6 +1548,19 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
       {/* Input bar：ChatGPT 式圆角胶囊卡片——桌面居中限宽、底部留白抬高，「+」上传在框内 */}
       <div className="px-4 sm:px-6 pb-3 sm:pb-6 pt-1 bg-dc-bg">
         <div className="max-w-3xl mx-auto">
+          {brewContext && (
+            <div className="flex items-center gap-2 mb-2 text-xs text-dc-text-2 bg-dc-accent-light border border-dc-accent/20 rounded-lg px-3 py-2">
+              <MessageSquare size={13} className="text-dc-accent flex-shrink-0" />
+              <span className="truncate">正在讨论：{brewContext.label} 的冲煮记录</span>
+              <button
+                onClick={() => { setBrewContext(null); brewContextRef.current = null }}
+                className="ml-auto text-dc-text-3 hover:text-dc-text-1 flex-shrink-0"
+                aria-label="取消关联这条冲煮记录"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
           <div className="bg-white border border-dc-border rounded-2xl shadow-sm px-2.5 py-2 focus-within:border-dc-accent transition-colors">
             {(pendingImages.length > 0 || preparingImages) && (
               <div className="flex flex-wrap gap-2 px-1.5 pt-1.5 pb-2">
@@ -1765,8 +1845,9 @@ function ChatInner() {
   const searchParams = useSearchParams()
   const newMode = searchParams.get('new')        // '1' = 冲煮记录向导, 'bean' = 建豆卡向导, null = 通用会话
   const linkedBeanId = searchParams.get('bean_id')
+  const linkedBrewId = searchParams.get('brew')  // 冲煮记录详情「问 AI」带入的讨论上下文
 
-  return <CoffeaChat newMode={newMode} linkedBeanId={linkedBeanId} />
+  return <CoffeaChat newMode={newMode} linkedBeanId={linkedBeanId} linkedBrewId={linkedBrewId} />
 }
 
 export default function ChatPage() {

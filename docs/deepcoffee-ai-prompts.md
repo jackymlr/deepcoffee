@@ -629,7 +629,7 @@ recommendation 字段规则（仅 completed 时填写；needs_input 时必须为
 
 ## 7. 🟡 冲煮 AI 复盘 `brew_recap`（待审核后实现，可选）
 
-- **触发**：`POST /v1/brew/confirm`（保存记录时生成复盘）
+- **触发**：`POST /v1/brew/confirm`（保存记录时生成复盘）；`POST /v1/brew/records/{record_id}/recap`（详情页手动生成 / 重新生成，覆盖手动建的记录与老记录）
 - **拟替代**：现有本地模板 `app/services/recap_service.py`
 - **调用入参**：`temperature=0.5`，`max_tokens=500`，`response_format={"type":"json_object"}`
 
@@ -656,7 +656,9 @@ recommendation 字段规则（仅 completed 时填写；needs_input 时必须为
 这杯冲煮参数：
 - 豆子：{bean_name}（{process} / {varietal}）
 - 器具：{device}，磨豆机：{grinder} {grind_setting}
+- 过滤介质：{filter_media}，用水：{water}
 - 粉量 {dose_g}g，水量 {water_ml}ml，粉水比 {ratio}，水温 {water_temp_c}℃，时间 {brew_time_seconds}s
+- 分段注水：{brew_steps}
 - 评分：总评 {overall}/5（其余分项：{分项评分}）
 - 备注：{notes}
 ```

@@ -74,6 +74,7 @@ export async function sendCoffeaMessage(
         session_id: req.session_id ?? null,
         attachments: req.attachments ?? [],
         ...(req.mode ? { mode: req.mode } : {}),
+        ...(req.brew_record_id ? { brew_record_id: req.brew_record_id } : {}),
       }),
     })
   }

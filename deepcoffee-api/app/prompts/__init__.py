@@ -318,7 +318,9 @@ BREW_RECAP_SYSTEM = """你是 DeepCoffee 的冲煮复盘助手。任务：根据
 BREW_RECAP_USER_TEMPLATE = """这杯冲煮参数：
 - 豆子：{bean_name}（{process} / {varietal}）
 - 器具：{device}，磨豆机：{grinder} {grind_setting}
+- 过滤介质：{filter_media}，用水：{water}
 - 粉量 {dose_g}g，水量 {water_ml}ml，粉水比 {ratio}，水温 {water_temp_c}℃，时间 {brew_time_seconds}s
+- 分段注水：{brew_steps}
 - 评分：总评 {overall}/5（其余分项：{分项评分}）
 - 备注：{notes}"""
 

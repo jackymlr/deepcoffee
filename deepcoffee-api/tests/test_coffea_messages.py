@@ -548,3 +548,50 @@ def test_existing_equipment_does_not_return_duplicate_capture_card() -> None:
     assert resp.status_code == 200, resp.text
     equipment = _result(resp.json(), "equipment_capture")
     assert equipment == [] or all(not r.get("output") or not r["output"].get("items") for r in equipment)
+
+
+def test_brew_record_context_slot_sets_active_entities() -> None:
+    client = TestClient(create_app())
+    headers = {"Authorization": "Bearer dev:coffea-brew-ctx-1:ctx@example.com"}
+    bean = client.post(
+        "/v1/beans/confirm",
+        headers=headers,
+        json={
+            "draft": {
+                "name": "上下文测试豆",
+                "roaster_name": "测试烘焙",
+                "bean_components": [{"origin_name": "巴拿马", "process_name": "水洗"}],
+            }
+        },
+    )
+    assert bean.status_code == 200, bean.text
+    bean_id = bean.json()["bean_id"]
+    rec = client.post(
+        "/v1/brew/records",
+        headers=headers,
+        json={"bean_card_id": bean_id, "device": "V60", "dose_g": 15, "water_ml": 240},
+    )
+    assert rec.status_code == 200, rec.text
+    record_id = rec.json()["id"]
+
+    # 「问 AI」带上记录 id：会话 active 实体指向该记录与其豆卡
+    res = client.post(
+        "/v1/coffea/messages",
+        headers=headers,
+        json={"message": "为什么这杯偏酸？", "brew_record_id": record_id},
+    )
+    assert res.status_code == 200, res.text
+    state = res.json()["state"]
+    assert state["active_brew_id"] == record_id
+    assert state["active_recipe_id"] == record_id
+    assert state["active_bean_id"] == bean_id
+
+    # 归属校验：别人的记录 id 被静默忽略（不报错、不写 state）
+    stranger = {"Authorization": "Bearer dev:coffea-brew-ctx-2:ctx2@example.com"}
+    res2 = client.post(
+        "/v1/coffea/messages",
+        headers=stranger,
+        json={"message": "随便聊聊", "brew_record_id": record_id},
+    )
+    assert res2.status_code == 200, res2.text
+    assert res2.json()["state"].get("active_brew_id") != record_id
