@@ -2,10 +2,8 @@
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { useState, useEffect, useCallback } from 'react'
-import {
-  MessageCircle, BookOpen, ClipboardList,
-  Settings, LayoutGrid, Menu, X, ShieldCheck, Wrench,
-} from 'lucide-react'
+import { MessageCircle, SlidersHorizontal, Menu, X, ShieldCheck } from 'lucide-react'
+import { BeanJar, DripperDrop, Kettle, BeansTwo, BookBean } from '@/components/CoffeeIcons'
 import InviteGateModal from '@/components/InviteGateModal'
 import { ProfileContext } from '@/components/ProfileContext'
 import { getUserProfile, getUserQuota } from '@/lib/api/user'
@@ -27,9 +25,9 @@ interface NavItem {
 
 const nav: NavItem[] = [
   { label: 'Deepcoffee AI', href: '/app/chat',      icon: MessageCircle },
-  { label: '我的豆仓',      href: '/app/beans',     icon: LayoutGrid },
-  { label: '冲煮记录',      href: '/app/records',   icon: ClipboardList },
-  { label: '我的器具',      href: '/app/equipment', icon: Wrench },
+  { label: '我的豆仓',      href: '/app/beans',     icon: BeanJar },
+  { label: '冲煮记录',      href: '/app/records',   icon: DripperDrop },
+  { label: '我的器具',      href: '/app/equipment', icon: Kettle },
 ]
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
@@ -142,9 +140,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const quotaUsageLabel = quota ? `${quotaPercent}%` : '暂不可用'
   const visibleNav: NavItem[] = [
     ...nav,
-    ...(canUseBeanSquare(profile) ? [{ label: '豆仓广场', href: '/app/bean-square', icon: LayoutGrid }] : []),
-    ...(canBrowseKnowledge(profile) ? [{ label: '知识库', href: '/knowledge', icon: BookOpen }] : []),
-    { label: '设置', href: '/app/settings', icon: Settings },
+    ...(canUseBeanSquare(profile) ? [{ label: '豆仓广场', href: '/app/bean-square', icon: BeansTwo }] : []),
+    ...(canBrowseKnowledge(profile) ? [{ label: '知识库', href: '/knowledge', icon: BookBean }] : []),
+    { label: '设置', href: '/app/settings', icon: SlidersHorizontal },
   ]
 
   // 侧边栏内容（桌面与移动抽屉共用）
