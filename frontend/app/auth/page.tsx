@@ -6,7 +6,7 @@ import { Coffee, CheckCircle2, XCircle, Loader2, MailCheck, AlertTriangle } from
 import { supabase } from '@/lib/supabase'
 import { setToken } from '@/lib/auth'
 import { redeemInviteCode, validateInviteCode } from '@/lib/api/user'
-import { ApiError, isApiEnabled } from '@/lib/api/client'
+import { ApiError, isApiEnabled, warmBackend } from '@/lib/api/client'
 
 // error：validate 请求本身失败（网络/服务异常），可点击重试——不能静默回 idle，
 // 否则用户会卡在「按钮永远置灰」且不知道原因。
@@ -81,6 +81,32 @@ function AuthInner() {
   const [pendingVerifyEmail, setPendingVerifyEmail] = useState<string | null>(null)
   const [resendCooldown, setResendCooldown] = useState(0)
   const [resendMsg, setResendMsg] = useState<string | null>(null)
+
+  // 已登录检测：登录态本就长期有效（记住登录），已登录者打开 /auth 不该再看到密码表单。
+  // getSession 通常读本地即回（未登录几乎零耗时），仅存量会话过期需刷新时才走网络，
+  // 故加 3s 超时兜底：超时/异常按未登录处理，正常显示表单，绝不卡死登录页。
+  const [sessionChecking, setSessionChecking] = useState(true)
+  useEffect(() => {
+    warmBackend() // 顺手预热后端（Cloud Run 冷启动约 7–8s），等用户登录完成时已就绪
+    let cancelled = false
+    ;(async () => {
+      try {
+        const result = await Promise.race([
+          supabase.auth.getSession().then(({ data }) => data.session),
+          new Promise<null>(resolve => setTimeout(() => resolve(null), 3000)),
+        ])
+        if (cancelled) return
+        if (result?.access_token) {
+          setToken(result.access_token)
+          await consumePendingInvite(result.access_token)
+          router.replace('/app') // 保持 checking 态直到跳转，避免表单闪现
+          return
+        }
+      } catch { /* 检测失败按未登录处理 */ }
+      if (!cancelled) setSessionChecking(false)
+    })()
+    return () => { cancelled = true }
+  }, [router])
 
   // Invite code validation (debounced)
   useEffect(() => {
@@ -219,8 +245,13 @@ function AuthInner() {
       {/* Card */}
       <div className="dc-card w-full max-w-md p-8">
 
-        {/* ── 邮箱验证引导屏（注册成功且需要确认时整卡替换）── */}
-        {pendingVerifyEmail ? (
+        {/* ── 已登录检测中：不闪密码表单，检测到有效登录直接进系统 ── */}
+        {sessionChecking ? (
+          <div className="flex flex-col items-center justify-center py-10 text-dc-text-3">
+            <Loader2 size={22} className="animate-spin mb-3" />
+            <p className="text-sm">正在检查登录状态…</p>
+          </div>
+        ) : pendingVerifyEmail ? (
           <div className="flex flex-col items-center text-center">
             <div className="w-14 h-14 rounded-full bg-dc-subtle flex items-center justify-center mb-5">
               <MailCheck size={26} className="text-dc-accent" />

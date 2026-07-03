@@ -43,6 +43,16 @@ function isRetryableMethod(method?: string): boolean {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
+// 后端跑在 Cloud Run（无常驻实例），闲置后首个请求要等冷启动（约 7–8s）。
+// 公开页（落地/登录）一打开就静默 ping /health 唤醒后端，等用户真正进系统时已就绪。
+// 纯尽力而为：失败/超时都无所谓，绝不打扰页面本身。
+let warmed = false
+export function warmBackend(): void {
+  if (!isApiEnabled || warmed || typeof window === 'undefined') return
+  warmed = true
+  fetch(`${API_BASE}/v1/health`, { method: 'GET' }).catch(() => {})
+}
+
 export async function apiFetch<T>(
   path: string,
   init?: RequestInit & { token?: string | null; timeoutMs?: number; retry?: number },

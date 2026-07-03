@@ -38,6 +38,13 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const [quota, setQuota] = useState<UserQuota | null>(null)
   const [accountLoading, setAccountLoading] = useState(true)
   const [accountError, setAccountError] = useState('')
+  // 守卫门闸：未过检前不渲染受保护内容，未登录直开 /app/* 不再闪一下页面骨架。
+  // 本地有 token 的正常用户在首帧 effect 里立即放行（乐观展示，真过期由后端 401 兜底登出），
+  // 只有「本地无 token」的访客才会短暂看到验证遮罩直到被送回登录页。
+  const [authGate, setAuthGate] = useState<'checking' | 'ok'>('checking')
+  useEffect(() => {
+    if (getToken()) setAuthGate('ok')
+  }, [])
 
   // 路由变化时自动关闭移动端抽屉
   useEffect(() => { setOpen(false) }, [path])
@@ -111,6 +118,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
         return
       }
       if (cancelled) return
+      setAuthGate('ok') // 本地原本无 token、由 getSession 换到会话的场景在此放行
       await loadAccount(token)
     }
     void init()
@@ -228,6 +236,16 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
   // 后端邀请门禁：账号未绑定邀请码时阻断业务操作，补码成功后重取 profile
   const needsInvite = isApiEnabled && profile != null && profile.invite_bound === false && profile.role !== 'admin'
+
+  // 门闸未过：整页只给品牌加载屏（未登录访客直开受保护链接时不闪任何页面骨架/侧边栏）
+  if (authGate === 'checking') {
+    return (
+      <div className="h-dvh bg-dc-bg flex flex-col items-center justify-center gap-3">
+        <img src="/logo.png" alt="DeepCoffee" className="h-10 w-10 object-contain" />
+        <p className="text-sm text-dc-text-3">正在验证登录状态…</p>
+      </div>
+    )
+  }
 
   return (
     <ProfileContext.Provider value={{ profile, loading: accountLoading }}>
