@@ -1,10 +1,10 @@
 'use client'
-import { useState, useRef, useEffect, Suspense } from 'react'
+import { useState, useRef, useEffect, useLayoutEffect, Suspense } from 'react'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import {
   Send, AlertTriangle, AlertCircle, CheckCircle2, Clock,
-  ImagePlus, X, Globe, Square, Plus, Trash2,
+  X, Globe, Square, Plus, Trash2,
 } from 'lucide-react'
 import { confirmBean, getBeans, getBeanEntityCatalog } from '@/lib/api/beans'
 import {
@@ -1019,8 +1019,29 @@ function dataUrlMime(d: string): string | undefined {
 const CHAT_STORE_VERSION = 1
 const MAX_STORED_TURNS = 60
 
+// 历史窗口化渲染：首屏只画最近 N 条（约 10 轮对话），往上滚/点按钮再逐段展开更早的。
+// 数据仍一次取回（服务端最多 80 条，纯文本不大），慢的是一次性渲染大量 markdown 气泡。
+const INITIAL_VISIBLE_MSGS = 20
+const OLDER_BATCH_MSGS = 40
+
 function chatStorageKey(userId: string): string {
   return `dc_chat_${userId}`
+}
+
+// 从本地 token 直接解出用户 id（dev token 取第二段；Supabase JWT 解 payload.sub，
+// 不做签名校验——只用来选本地缓存的 key，鉴权仍由后端负责）。
+// 这样缓存秒开不必等 /me 返回：进聊天页当帧即可画出上次的对话。
+function uidFromToken(token: string | null): string | null {
+  if (!token) return null
+  if (token.startsWith('dev:')) return token.split(':')[1] || null
+  const parts = token.split('.')
+  if (parts.length < 2) return null
+  try {
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'))) as { sub?: unknown }
+    return typeof payload.sub === 'string' && payload.sub ? payload.sub : null
+  } catch {
+    return null
+  }
 }
 
 function persistTurns(key: string, sessionId: string | null, turns: ChatTurn[]) {
@@ -1046,20 +1067,31 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null)  // 点击放大查看的聊天图片
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [sending, setSending] = useState(false)
+  // 历史窗口：只渲染最近 visibleCount 条,更早的滚到顶/点按钮再展开
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MSGS)
   const msgsRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const abortRef = useRef<AbortController | null>(null)
   // restoredRef 置 true 后才开始写盘，避免「先用空数组覆盖了已存的历史」
   const restoredRef = useRef(false)
+  // 加载竞态护栏：服务端会话是否已成功返回 / 是否已用本地缓存先画 / 用户是否已开始交互
+  const serverOkRef = useRef(false)
+  const cachePaintedRef = useRef(false)
+  const interactedRef = useRef(false)
 
-  const storageKey = profile ? chatStorageKey(profile.id) : null
+  // 缓存 key 优先从本地 token 解 uid（同步可得，不等 /me），profile 仅作兜底
+  const [tokenUid, setTokenUid] = useState<string | null>(null)
+  useEffect(() => { setTokenUid(uidFromToken(getToken())) }, [])
+  const cacheUid = tokenUid ?? profile?.id ?? null
+  const storageKey = cacheUid ? chatStorageKey(cacheUid) : null
 
-  // 挂载时加载该用户那条永久对话：服务端为唯一真相（跨设备同步），失败回退本地缓存。
+  // 挂载即拉服务端那条永久对话（不等 profile——与账户加载并行，砍掉一截串行等待）。
+  // 服务端为唯一真相（跨设备同步）；不可达时由下面的缓存 effect 回退本地。
   // 向导模式（记录 / 建豆卡）例外：不载历史，只 seed 一条 AI 引导语（客户端合成、不入服务端会话）；
   // 仍取回 sessionId 让本轮发送追加进同一条会话，事后在通用「Deepcoffee AI」里翻得到。
   useEffect(() => {
-    if (!storageKey || restoredRef.current) return
+    if (restoredRef.current) return
     restoredRef.current = true
     if (isWizard) {
       setMessages([{ role: 'assistant', text: isBean ? BEAN_WIZARD_GUIDE : BREW_WIZARD_GUIDE, at: Date.now() }])
@@ -1073,8 +1105,11 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
       const server = await getCoffeaSession(getToken())
       if (cancelled) return
       if (server) {
+        serverOkRef.current = true
         setSessionId(server.session_id)
-        if (server.turns.length > 0) {
+        // 用户已抢先开聊（缓存秒开后发了消息）就别覆盖正在进行的对话了,
+        // 本地与服务端下轮发送后自然合流（发送走同一条服务端会话）。
+        if (server.turns.length > 0 && !interactedRef.current) {
           // 服务端是真相（跨设备）：文字 / 结果 / 图片 URL 都来自服务端。
           setMessages(server.turns.map(t => ({
             role: t.role,
@@ -1084,21 +1119,27 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
             images: t.images ?? undefined,
           })))
         }
-        return
       }
-      // 服务端不可达：回退本地缓存
-      try {
-        const raw = localStorage.getItem(storageKey)
-        if (!raw) return
-        const saved = JSON.parse(raw) as { v?: number; sessionId?: string | null; turns?: ChatTurn[] }
-        if (saved.v === CHAT_STORE_VERSION && Array.isArray(saved.turns) && saved.turns.length > 0) {
-          setMessages(saved.turns)
-          setSessionId(saved.sessionId ?? null)
-        }
-      } catch { /* 损坏数据直接忽略 */ }
     })()
     return () => { cancelled = true }
-  }, [storageKey])
+  }, [isWizard, isBean])
+
+  // 本地缓存秒开：profile 一到（缓存按用户分 key）就先画上次的对话，服务端返回后覆盖对齐。
+  // 服务端已先一步成功返回则跳过；也承担「服务端不可达」的离线回退。
+  useEffect(() => {
+    if (!storageKey || isWizard || cachePaintedRef.current) return
+    if (serverOkRef.current || interactedRef.current) return
+    cachePaintedRef.current = true
+    try {
+      const raw = localStorage.getItem(storageKey)
+      if (!raw) return
+      const saved = JSON.parse(raw) as { v?: number; sessionId?: string | null; turns?: ChatTurn[] }
+      if (saved.v === CHAT_STORE_VERSION && Array.isArray(saved.turns) && saved.turns.length > 0) {
+        setMessages(cur => (cur.length > 0 ? cur : saved.turns!))
+        setSessionId(cur => cur ?? saved.sessionId ?? null)
+      }
+    } catch { /* 损坏数据直接忽略 */ }
+  }, [storageKey, isWizard])
 
   // 每次消息变化落盘（本地缓存，离线用；服务端才是真相）
   useEffect(() => {
@@ -1108,6 +1149,27 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
 
   const hasUserTurn = messages.some(m => m.role === 'user')
   const hints = isBean ? BEAN_GUIDE_HINTS : isBrew ? BREW_HINTS : mockSuggestions
+
+  // 历史窗口：只渲染最近 visibleCount 条；隐藏条数>0 时顶部给「查看更早」入口 + 滚到顶自动展开
+  const hiddenCount = Math.max(0, messages.length - visibleCount)
+  const visibleMessages = hiddenCount > 0 ? messages.slice(hiddenCount) : messages
+  // 只有「向上」滚近顶才自动展开：初始/新消息的平滑滚底动画从 0 起步会路过顶部区间，
+  // 不加方向判断会把整段历史误展开。
+  const lastScrollTopRef = useRef(0)
+  // 展开更早消息时锚定视口：记录展开前内容高度，DOM 更新后把差值补回 scrollTop，画面不跳
+  const prevScrollHeightRef = useRef<number | null>(null)
+  function revealOlder() {
+    if (hiddenCount <= 0 || prevScrollHeightRef.current != null) return
+    prevScrollHeightRef.current = msgsRef.current?.scrollHeight ?? null
+    setVisibleCount(c => c + OLDER_BATCH_MSGS)
+  }
+  useLayoutEffect(() => {
+    const el = msgsRef.current
+    if (el && prevScrollHeightRef.current != null) {
+      el.scrollTop += el.scrollHeight - prevScrollHeightRef.current
+      prevScrollHeightRef.current = null
+    }
+  }, [visibleCount])
 
   useEffect(() => {
     msgsRef.current?.scrollTo({ top: msgsRef.current.scrollHeight, behavior: 'smooth' })
@@ -1136,6 +1198,7 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
   async function send(text?: string) {
     const t = (text ?? input).trim()
     if ((!t && pendingImages.length === 0) || sending || preparingImages) return
+    interactedRef.current = true // 此后迟到的历史加载不再覆盖进行中的对话
     const images = pendingImages
     const attachments: CoffeaAttachment[] = images.map(d => ({
       type: 'image',
@@ -1250,7 +1313,31 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
 
   return (
     <div className="flex flex-col h-full">
-      <div ref={msgsRef} className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 space-y-6">
+      <div
+        ref={msgsRef}
+        onScroll={() => {
+          const el = msgsRef.current
+          if (!el) return
+          const goingUp = el.scrollTop < lastScrollTopRef.current
+          lastScrollTopRef.current = el.scrollTop
+          if (goingUp && el.scrollTop < 60 && hiddenCount > 0) revealOlder()
+        }}
+        className="flex-1 overflow-y-auto px-4 sm:px-6 py-6"
+      >
+      {/* 消息流与输入框同列限宽，桌面居中（手机等于全宽） */}
+      <div className={`max-w-3xl mx-auto ${messages.length === 0 ? 'h-full' : 'space-y-6'}`}>
+
+        {/* 更早的历史（窗口外）：点按展开，或滚动到顶自动展开 */}
+        {hiddenCount > 0 && (
+          <div className="flex justify-center">
+            <button
+              onClick={revealOlder}
+              className="text-xs text-dc-text-3 bg-dc-subtle rounded-full px-3.5 py-1.5 hover:text-dc-accent hover:bg-dc-accent-light transition-colors"
+            >
+              查看更早消息（还有 {hiddenCount} 条）
+            </button>
+          </div>
+        )}
 
         {/* Empty hero */}
         {messages.length === 0 && (
@@ -1277,14 +1364,15 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
           </div>
         )}
 
-        {/* Message thread */}
-        {messages.map((m, i) => {
+        {/* Message thread（只渲染窗口内的最近若干条） */}
+        {visibleMessages.map((m, i) => {
+          const absIdx = hiddenCount + i // messages 里的绝对下标（草稿卡回写状态要用）
           // 微信式居中时间戳：首条带时间的消息，或与上一条带时间消息间隔超过阈值
           let showTime = false
           if (m.at) {
             let prevAt: number | undefined
             for (let j = i - 1; j >= 0; j--) {
-              if (messages[j].at) { prevAt = messages[j].at; break }
+              if (visibleMessages[j].at) { prevAt = visibleMessages[j].at; break }
             }
             showTime = prevAt === undefined || m.at - prevAt > TIME_GAP_MS
           }
@@ -1341,7 +1429,7 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
                       return <BrewRecordOffer key={j} result={r} onSend={(text) => send(text)} />
                     }
                     if ((r.type === 'read_bean_card_image' || r.type === 'create_or_update_bean_card') && r.output?.draft) {
-                      return <ChatBeanDraft key={j} result={r} onPatch={(patch, message) => patchResultOutput(i, j, patch, message)} />
+                      return <ChatBeanDraft key={j} result={r} onPatch={(patch, message) => patchResultOutput(absIdx, j, patch, message)} />
                     }
                     if (r.type === 'brew_record_parse' && r.output?.draft) {
                       return (
@@ -1349,12 +1437,12 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
                           key={j}
                           result={r}
                           linkedBeanId={linkedBeanId}
-                          onPatch={(patch, message) => patchResultOutput(i, j, patch, message)}
+                          onPatch={(patch, message) => patchResultOutput(absIdx, j, patch, message)}
                         />
                       )
                     }
                     if (r.type === 'equipment_capture' && r.output?.items) {
-                      return <ChatEquipmentDraft key={j} result={r} onPatch={(patch, message) => patchResultOutput(i, j, patch, message)} />
+                      return <ChatEquipmentDraft key={j} result={r} onPatch={(patch, message) => patchResultOutput(absIdx, j, patch, message)} />
                     }
                     return <ActionResultCard key={j} result={r} replyText={m.text} />
                   })}
@@ -1363,7 +1451,7 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
             </div>
           )
           return (
-            <div key={i} className="space-y-6">
+            <div key={absIdx} className="space-y-6">
               {showTime && m.at && <TimeDivider at={m.at} />}
               {bubble}
             </div>
@@ -1388,66 +1476,74 @@ function CoffeaChat({ newMode, linkedBeanId }: { newMode: string | null; linkedB
           </div>
         )}
       </div>
+      </div>
 
-      {/* Input bar */}
-      <div className="px-4 sm:px-6 py-4 border-t border-dc-border bg-dc-bg">
-        {(pendingImages.length > 0 || preparingImages) && (
-          <div className="flex flex-wrap gap-2 mb-3">
-            {pendingImages.map((src, i) => (
-              <div key={i} className="relative">
-                <img src={src} alt="待发送" className="w-16 h-16 object-cover rounded-lg border border-dc-border" />
-                <button
-                  onClick={() => setPendingImages(cur => cur.filter((_, j) => j !== i))}
-                  className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-dc-text-1 text-white flex items-center justify-center"
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            ))}
-            {preparingImages && (
-              <div className="h-16 px-3 rounded-lg border border-dc-border bg-white flex items-center text-xs text-dc-text-3">
-                图片处理中…
+      {/* Input bar：ChatGPT 式圆角胶囊卡片——桌面居中限宽、底部留白抬高，「+」上传在框内 */}
+      <div className="px-4 sm:px-6 pb-3 sm:pb-6 pt-1 bg-dc-bg">
+        <div className="max-w-3xl mx-auto">
+          <div className="bg-white border border-dc-border rounded-2xl shadow-sm px-2.5 py-2 focus-within:border-dc-accent transition-colors">
+            {(pendingImages.length > 0 || preparingImages) && (
+              <div className="flex flex-wrap gap-2 px-1.5 pt-1.5 pb-2">
+                {pendingImages.map((src, i) => (
+                  <div key={i} className="relative">
+                    <img src={src} alt="待发送" className="w-16 h-16 object-cover rounded-lg border border-dc-border" />
+                    <button
+                      onClick={() => setPendingImages(cur => cur.filter((_, j) => j !== i))}
+                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-dc-text-1 text-white flex items-center justify-center"
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                ))}
+                {preparingImages && (
+                  <div className="h-16 px-3 rounded-lg border border-dc-border bg-dc-subtle flex items-center text-xs text-dc-text-3">
+                    图片处理中…
+                  </div>
+                )}
               </div>
             )}
+            <div className="flex gap-1.5 items-end">
+              <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={e => handleFiles(e.target.files)} />
+              <button
+                onClick={() => fileRef.current?.click()}
+                disabled={sending || preparingImages}
+                title="上传图片"
+                aria-label="上传图片"
+                className="text-dc-text-2 hover:text-dc-accent hover:bg-dc-subtle rounded-full p-2 flex-shrink-0 disabled:opacity-40 transition-colors"
+              >
+                <Plus size={20} />
+              </button>
+              <textarea
+                ref={taRef}
+                value={input}
+                onChange={e => setInput(e.target.value)}
+                onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() } }}
+                disabled={sending}
+                rows={1}
+                className="flex-1 resize-none bg-transparent border-0 focus:outline-none text-sm leading-relaxed py-2 max-h-40 overflow-y-auto placeholder:text-dc-text-3 disabled:opacity-50 disabled:cursor-not-allowed"
+                placeholder={sending ? 'Coffea 思考中…' : preparingImages ? '图片处理中…' : '关于咖啡的一切，都可以问我'}
+              />
+              {sending ? (
+                <button
+                  onClick={stopSending}
+                  title="停止"
+                  className="btn-primary rounded-full p-2 flex-shrink-0"
+                >
+                  <Square size={15} fill="currentColor" />
+                </button>
+              ) : (
+                <button
+                  onClick={() => send()}
+                  disabled={preparingImages || (!input.trim() && pendingImages.length === 0)}
+                  title="发送"
+                  className="btn-primary rounded-full p-2 flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Send size={15} />
+                </button>
+              )}
+            </div>
           </div>
-        )}
-        <div className="flex gap-2 items-end w-full">
-          <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={e => handleFiles(e.target.files)} />
-          <button
-            onClick={() => fileRef.current?.click()}
-            disabled={sending || preparingImages}
-            title="上传图片"
-            className="text-dc-text-3 hover:text-dc-accent p-2.5 flex-shrink-0 disabled:opacity-40"
-          >
-            <ImagePlus size={18} />
-          </button>
-          <textarea
-            ref={taRef}
-            value={input}
-            onChange={e => setInput(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() } }}
-            disabled={sending}
-            rows={1}
-            className="dc-input flex-1 resize-none max-h-28 overflow-y-auto leading-relaxed disabled:opacity-50 disabled:cursor-not-allowed"
-            placeholder={sending ? 'Coffea 思考中…' : preparingImages ? '图片处理中…' : ''}
-          />
-          {sending ? (
-            <button
-              onClick={stopSending}
-              title="停止"
-              className="btn-primary p-2.5 flex-shrink-0"
-            >
-              <Square size={16} fill="currentColor" />
-            </button>
-          ) : (
-            <button
-              onClick={() => send()}
-              disabled={preparingImages || (!input.trim() && pendingImages.length === 0)}
-              className="btn-primary p-2.5 flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <Send size={16} />
-            </button>
-          )}
+          <p className="text-center text-xs text-dc-text-3 mt-2">Coffea 也可能会犯错。请核查关键信息。</p>
         </div>
       </div>
       <ImageLightbox src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
