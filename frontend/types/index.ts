@@ -522,6 +522,8 @@ export interface CoffeaMessageRequest {
   attachments?: CoffeaAttachment[]
   // 向导模式提示：'bean_create' 时后端确定性走文字建豆卡（供「AI 新增豆卡」向导用）
   mode?: 'bean_create'
+  // 从冲煮记录详情「问 AI」进入：后端把该记录设为会话讨论上下文（AI 拿到全量参数）
+  brew_record_id?: string | null
 }
 
 export interface CoffeaMessageResponse {

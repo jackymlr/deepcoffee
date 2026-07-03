@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 
 from app.prompts import BREW_RECAP_SYSTEM, BREW_RECAP_USER_TEMPLATE
-from app.schemas.brew import BrewDraft
+from app.schemas.brew import BrewDraft, BrewStep
 from app.services.model_gateway import ModelGateway, model_gateway
 from app.services.model_json import chat_json
 
@@ -19,6 +19,23 @@ _SUB_LABELS = [
     ("香气", "aroma"), ("风味", "flavor"), ("余韵", "aftertaste"),
     ("酸质", "acidity"), ("醇厚", "body"), ("平衡", "balance"),
 ]
+
+
+def _format_steps(steps: list[BrewStep]) -> str:
+    # time_seconds 是从开始计时的时间点、water_ml 是该段注入量（语义见 BREW_PARSE_SYSTEM），
+    # 顺手累加出累计量，让模型能就注水节奏给建议。
+    if not steps:
+        return "无"
+    parts: list[str] = []
+    total = 0.0
+    for s in steps:
+        mm, ss = divmod(s.time_seconds, 60)
+        seg = f"{mm}:{ss:02d} {s.action}"
+        if s.water_ml is not None:
+            total += s.water_ml
+            seg += f" 注水{s.water_ml:g}ml（累计{total:g}ml）"
+        parts.append(seg)
+    return "；".join(parts)
 
 
 def _format_user(draft: BrewDraft) -> str:
@@ -37,11 +54,14 @@ def _format_user(draft: BrewDraft) -> str:
         device=draft.device or "未知",
         grinder=draft.grinder or "未知",
         grind_setting=draft.grind_setting or "未知",
+        filter_media=draft.filter_media or "未知",
+        water=draft.water or "未知",
         dose_g=draft.dose_g if draft.dose_g is not None else "?",
         water_ml=draft.water_ml if draft.water_ml is not None else "?",
         ratio=draft.ratio or "?",
         water_temp_c=draft.water_temp_c if draft.water_temp_c is not None else "?",
         brew_time_seconds=draft.brew_time_seconds if draft.brew_time_seconds is not None else "?",
+        brew_steps=_format_steps(draft.brew_steps),
         overall=overall,
         分项评分=("、".join(sub_parts) or "无"),
         notes=draft.notes or "无",

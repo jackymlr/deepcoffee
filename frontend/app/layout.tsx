@@ -13,6 +13,9 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = {
   themeColor: '#8a5a2b',
+  // 手机键盘弹出时收缩布局视口（Android Chrome 生效；iOS 忽略，另由聊天页
+  // 监听 visualViewport 处理），让输入框贴在键盘上方而不是被整页顶走。
+  interactiveWidget: 'resizes-content',
 }
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

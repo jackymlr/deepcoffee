@@ -220,3 +220,8 @@ export async function updateRecord(id: string, patch: Record<string, unknown>, t
 export async function deleteRecord(id: string, token?: string | null): Promise<void> {
   await apiFetch(`/brew/records/${id}`, { method: 'DELETE', token })
 }
+
+// POST /v1/brew/records/:id/recap —— 生成 / 重新生成 AI 复盘（手动建的记录与老记录也能补上）
+export async function generateRecap(id: string, token?: string | null): Promise<BrewRecord> {
+  return apiFetch(`/brew/records/${id}/recap`, { method: 'POST', token })
+}

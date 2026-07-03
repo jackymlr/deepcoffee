@@ -41,6 +41,11 @@ class CoffeaMessageRequest(BaseModel):
         default=None,
         description="向导模式提示：'bean_create' 时后端确定性走文字建豆卡（短路调度器），供「AI 新增豆卡」向导使用",
     )
+    brew_record_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description="从冲煮记录详情「问 AI」进入时的上下文记录 id；校验归属后设为会话的 active 冲煮，教练即拿到该记录全量参数",
+    )
 
 
 class CoffeaSessionState(BaseModel):

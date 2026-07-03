@@ -11,6 +11,11 @@
     -webkit-font-smoothing: antialiased;
   }
 
+  /* 手机上到达滚动边缘后不再把整个页面橡皮筋式拖走（聊天页输入框被连带拖动的元凶之一）。 */
+  html, body {
+    overscroll-behavior-y: none;
+  }
+
   /* Hide scrollbar but keep functionality */
   .no-scroll::-webkit-scrollbar { display: none; }
   .no-scroll { scrollbar-width: none; }

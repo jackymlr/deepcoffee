@@ -323,6 +323,20 @@ class BrewRecordRepository:
         card = await session.get(UserBeanCardORM, row.bean_card_id) if row.bean_card_id else None
         return _to_record(row, card)
 
+    async def set_recap(
+        self, session: AsyncSession, *, user_id: str, record_id: str, recap: str, suggestions: list[str]
+    ) -> BrewRecord | None:
+        # 复盘不走 BrewRecordUpdateRequest（那是用户可编辑字段），单独落库避免被普通 PATCH 误改。
+        row = await session.get(BrewRecordORM, record_id)
+        if row is None or row.user_id != user_id:
+            return None
+        row.recap = recap
+        row.suggestions = suggestions
+        await session.flush()
+        await session.refresh(row)
+        card = await session.get(UserBeanCardORM, row.bean_card_id) if row.bean_card_id else None
+        return _to_record(row, card)
+
     async def delete(self, session: AsyncSession, *, user_id: str, record_id: str) -> bool:
         row = await session.get(BrewRecordORM, record_id)
         if row is None or row.user_id != user_id:

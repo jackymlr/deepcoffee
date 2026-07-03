@@ -2,11 +2,11 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
-import { ArrowLeft, MessageSquare, Pencil, Trash2 } from 'lucide-react'
+import { ArrowLeft, MessageSquare, Pencil, RefreshCw, Trash2 } from 'lucide-react'
 import { BrewRecordForm, type BrewRecordFormSubmit } from '@/components/BrewRecordForm'
 import { getBeans } from '@/lib/api/beans'
 import { createEquipment, listEquipment, type EquipmentProfile } from '@/lib/api/equipment'
-import { deleteRecord, getComparisons, getRecord, updateRecord } from '@/lib/api/records'
+import { deleteRecord, generateRecap, getComparisons, getRecord, updateRecord } from '@/lib/api/records'
 import { getToken } from '@/lib/auth'
 import type { Bean, BrewComparisonItem, BrewEvaluation, BrewRecord } from '@/types'
 import SetRecommendedBtn from '@/components/SetRecommendedBtn'
@@ -100,6 +100,7 @@ export default function RecordDetailPage() {
   const [editing, setEditing] = useState(false)
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [recapLoading, setRecapLoading] = useState(false)
   const [actionError, setActionError] = useState('')
 
   useEffect(() => {
@@ -148,6 +149,19 @@ export default function RecordDetailPage() {
       setActionError(err instanceof Error ? err.message : '保存失败，请稍后重试。')
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function regenRecap() {
+    setRecapLoading(true)
+    setActionError('')
+    try {
+      const updated = await generateRecap(id, getToken())
+      setRecord(updated)
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '复盘生成失败，请稍后重试。')
+    } finally {
+      setRecapLoading(false)
     }
   }
 
@@ -210,6 +224,15 @@ export default function RecordDetailPage() {
   const date = record.created_at.slice(0, 10)
   const brewTime = record.brew_time ?? (record.brew_time_seconds ? fmtTime(record.brew_time_seconds) : undefined)
   const sensoryText = record.notes ?? record.evaluation?.overall?.description
+
+  // 冲煮阶段语义（与 AI 解析约定一致）：时刻 = 从开始计时的时间点，注水 = 该段注入量。
+  // 累计注水由前端逐段累加，某段没记水量则该行不显示累计（避免误导）。
+  let cumWater = 0
+  const stepRows = record.brew_steps.map(step => {
+    if (step.water_ml !== undefined) cumWater = Math.round((cumWater + step.water_ml) * 10) / 10
+    return { ...step, cumulative: step.water_ml !== undefined ? cumWater : null }
+  })
+  const totalStepWater = cumWater
 
   const brewParams: [string, string | undefined][] = [
     ['冲煮方式', record.brew_method ?? undefined],
@@ -322,31 +345,49 @@ export default function RecordDetailPage() {
             {/* Brew steps */}
             <div className="dc-card p-5">
               <h2 className="section-title mb-4">冲煮阶段</h2>
-              {record.brew_steps.length > 0 ? (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-dc-border text-xs text-dc-text-3">
-                        <th className="text-left font-medium pb-2 w-8">段</th>
-                        <th className="text-left font-medium pb-2 w-16">时间</th>
-                        <th className="text-left font-medium pb-2 w-20">注水</th>
-                        <th className="text-left font-medium pb-2">手法</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-dc-border">
-                      {record.brew_steps.map((step, i) => (
-                        <tr key={i} className="text-dc-text-2">
-                          <td className="py-2.5 text-dc-text-3 text-xs">{i + 1}</td>
-                          <td className="py-2.5 font-mono text-xs">{fmtTime(step.time_seconds)}</td>
-                          <td className="py-2.5 text-xs">
-                            {step.water_ml !== undefined ? `${step.water_ml} ml` : <span className="text-dc-text-3">—</span>}
-                          </td>
-                          <td className="py-2.5 text-xs">{step.action}</td>
+              {stepRows.length > 0 ? (
+                <>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b border-dc-border text-xs text-dc-text-3">
+                          <th className="text-left font-medium pb-2 w-8">段</th>
+                          <th className="text-left font-medium pb-2 w-14">时刻</th>
+                          <th className="text-left font-medium pb-2 w-20">本段注水</th>
+                          <th className="text-left font-medium pb-2 w-20">累计注水</th>
+                          <th className="text-left font-medium pb-2">手法</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="divide-y divide-dc-border">
+                        {stepRows.map((step, i) => (
+                          <tr key={i} className="text-dc-text-2">
+                            <td className="py-2.5 text-dc-text-3 text-xs">{i + 1}</td>
+                            <td className="py-2.5 font-mono text-xs">{fmtTime(step.time_seconds)}</td>
+                            <td className="py-2.5 text-xs">
+                              {step.water_ml !== undefined ? `+${step.water_ml} ml` : <span className="text-dc-text-3">—</span>}
+                            </td>
+                            <td className="py-2.5 text-xs">
+                              {step.cumulative !== null ? `${step.cumulative} ml` : <span className="text-dc-text-3">—</span>}
+                            </td>
+                            <td className="py-2.5 text-xs">{step.action}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      {totalStepWater > 0 && (
+                        <tfoot>
+                          <tr className="border-t border-dc-border text-xs font-medium text-dc-text-1">
+                            <td className="pt-2.5" />
+                            <td className="pt-2.5">合计</td>
+                            <td className="pt-2.5" />
+                            <td className="pt-2.5">{totalStepWater} ml</td>
+                            <td className="pt-2.5">{brewTime ? `总时长 ${brewTime}` : ''}</td>
+                          </tr>
+                        </tfoot>
+                      )}
+                    </table>
+                  </div>
+                  <p className="text-xs text-dc-text-3 mt-3">时刻为从开始计时的时间点；本段注水为该段注入量。</p>
+                </>
               ) : (
                 <p className="text-sm text-dc-text-3">暂无冲煮阶段数据</p>
               )}
@@ -387,33 +428,46 @@ export default function RecordDetailPage() {
               </div>
             </div>
 
-            {/* Raw input */}
-            {record.raw_input?.trim() && (
-              <div className="dc-card p-5">
-                <h2 className="section-title mb-3">原始输入</h2>
-                <blockquote className="border-l-2 border-dc-border pl-3 text-sm text-dc-text-3 italic leading-relaxed">
-                  {record.raw_input}
-                </blockquote>
-              </div>
-            )}
-
-            {/* AI recap */}
-            {record.recap && (
-              <div className="bg-dc-accent-light border border-dc-accent/20 border-l-4 border-l-dc-accent rounded-xl p-5">
-                <div className="text-xs font-bold text-dc-accent uppercase tracking-wide mb-2">AI 复盘</div>
-                <p className="text-sm text-dc-text-1 leading-relaxed mb-3">{record.recap}</p>
-                {record.suggestions.length > 0 && (
-                  <div className="space-y-1.5">
-                    {record.suggestions.map(s => (
-                      <div key={s} className="flex gap-2 text-sm text-dc-text-2">
-                        <span className="text-dc-accent flex-shrink-0">→</span>
-                        {s}
-                      </div>
-                    ))}
-                  </div>
+            {/* AI recap：有则展示 + 可重算；没有（手动建的 / 老记录）也能一键补上 */}
+            <div className="bg-dc-accent-light border border-dc-accent/20 border-l-4 border-l-dc-accent rounded-xl p-5">
+              <div className="flex items-center justify-between mb-2">
+                <div className="text-xs font-bold text-dc-accent uppercase tracking-wide">AI 复盘</div>
+                {record.recap && (
+                  <button
+                    onClick={regenRecap}
+                    disabled={recapLoading}
+                    className="text-xs text-dc-accent hover:underline disabled:opacity-50 flex items-center gap-1"
+                  >
+                    <RefreshCw size={12} className={recapLoading ? 'animate-spin' : ''} />
+                    {recapLoading ? '生成中…' : '重新生成'}
+                  </button>
                 )}
               </div>
-            )}
+              {record.recap ? (
+                <>
+                  <p className="text-sm text-dc-text-1 leading-relaxed mb-3">{record.recap}</p>
+                  {record.suggestions.length > 0 && (
+                    <div className="space-y-1.5">
+                      {record.suggestions.map(s => (
+                        <div key={s} className="flex gap-2 text-sm text-dc-text-2">
+                          <span className="text-dc-accent flex-shrink-0">→</span>
+                          {s}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <p className="text-sm text-dc-text-2 leading-relaxed mb-3">
+                    这条记录还没有 AI 复盘。生成后会依据参数、分段注水和评分给出下一杯的调整建议。
+                  </p>
+                  <button onClick={regenRecap} disabled={recapLoading} className="btn-primary text-sm py-2 disabled:opacity-50">
+                    {recapLoading ? '生成中…' : '生成 AI 复盘'}
+                  </button>
+                </>
+              )}
+            </div>
           </div>
 
           {/* Right column */}
@@ -451,9 +505,9 @@ export default function RecordDetailPage() {
               </div>
             )}
 
-            {/* Ask AI */}
+            {/* Ask AI：带上记录 id，聊天页把这条记录设为讨论上下文（AI 拿到全量参数） */}
             <Link
-              href="/app/chat"
+              href={`/app/chat?brew=${record.id}`}
               className="dc-card p-5 flex items-center gap-3 hover:border-dc-accent-hi transition-colors block"
             >
               <div className="w-9 h-9 rounded-full bg-dc-accent flex-shrink-0 flex items-center justify-center">
