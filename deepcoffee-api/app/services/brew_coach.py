@@ -41,6 +41,7 @@ async def coach_with_model(
     active_equipment: Any = None,
     active_recipe: Any = None,
     entity_inventory: Any = None,
+    referenced_records: Any = None,
     image_urls: list[str] | None = None,
     taste_feedback: Any = None,
     history: list[dict[str, str]] | None = None,
@@ -60,6 +61,7 @@ async def coach_with_model(
         else image_unavailable_note(image_urls, vision_model)
     )
     user_content = BREW_COACH_USER_TEMPLATE.format(
+        referenced_records=_as_text(referenced_records),
         active_bean=_as_text(active_bean),
         active_equipment=_as_text(active_equipment),
         active_recipe=_as_text(active_recipe),

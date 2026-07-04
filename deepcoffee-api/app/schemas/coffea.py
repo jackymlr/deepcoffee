@@ -33,6 +33,13 @@ class CoffeaAttachment(BaseModel):
     note: str | None = None  # 用户对该附件的文字说明
 
 
+class CoffeaReference(BaseModel):
+    """用户在输入框里 @ 引用的一条记录（豆卡 / 冲煮记录 / 器具）。"""
+
+    type: Literal["bean", "brew", "gear"]
+    id: str = Field(min_length=1, max_length=64)
+
+
 class CoffeaMessageRequest(BaseModel):
     message: str = Field(min_length=1, description="本轮用户自然语言消息")
     session_id: str | None = Field(default=None, description="续接已有会话；为空则后端新建")
@@ -41,10 +48,14 @@ class CoffeaMessageRequest(BaseModel):
         default=None,
         description="向导模式提示：'bean_create' 时后端确定性走文字建豆卡（短路调度器），供「AI 新增豆卡」向导使用",
     )
+    references: list[CoffeaReference] = Field(
+        default_factory=list,
+        description="本轮 @ 引用的记录；校验归属后全量注入教练上下文并更新会话 active 实体",
+    )
     brew_record_id: str | None = Field(
         default=None,
         max_length=64,
-        description="从冲煮记录详情「问 AI」进入时的上下文记录 id；校验归属后设为会话的 active 冲煮，教练即拿到该记录全量参数",
+        description="（已由 references 取代，保留兼容）等价于 references 里的一条 brew 引用",
     )
 
 
@@ -118,6 +129,7 @@ class CoffeaSessionTurn(BaseModel):
     results: list[dict[str, Any]] = Field(default_factory=list)
     at: int | None = None
     images: list[str] = Field(default_factory=list)  # 图床公开 URL（跨设备回看）
+    refs: list[dict[str, Any]] = Field(default_factory=list)  # 用户 @ 引用的胶囊（type+label），回放气泡内展示
 
 
 class CoffeaSessionHistory(BaseModel):

@@ -4,7 +4,7 @@ import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import {
   Send, AlertTriangle, AlertCircle, CheckCircle2, Clock,
-  X, Globe, Square, Plus, Trash2, MessageSquare,
+  X, Globe, Square, Plus, Trash2,
 } from 'lucide-react'
 import { confirmBean, getBeans, getBeanEntityCatalog } from '@/lib/api/beans'
 import {
@@ -16,11 +16,12 @@ import {
   type EquipmentProfile,
 } from '@/lib/api/equipment'
 import { Combobox, type ComboOption } from '@/components/Combobox'
+import { BeanJar, DripperDrop, Kettle } from '@/components/CoffeeIcons'
 import { entityCatalogOptions, beanFieldSuggestions, type BeanFieldSuggestions } from '@/lib/beans'
 
 const EMPTY_BEAN_SUGGESTIONS: BeanFieldSuggestions = { processes: [], origins: [], varietals: [], roasters: [] }
 import { softValidate, type FieldKind } from '@/lib/validate'
-import { confirmBrew, getRecord } from '@/lib/api/records'
+import { confirmBrew, getRecord, getRecords } from '@/lib/api/records'
 import {
   sendCoffeaMessage,
   getCoffeaSession,
@@ -975,14 +976,49 @@ function BrewRecordOffer({ result, onSend }: { result: ActionResult; onSend: (te
 // Coffea 真实对话线程（通用聊天 + 冲煮记录）
 // ─────────────────────────────────────────────────────────
 interface ChatTurn {
-  role: 'user' | 'assistant'
+  role: 'user' | 'assistant' | 'system'  // system = 本地指令反馈条（不发服务端、不持久化）
   text?: string | null
   images?: string[]          // data URL 预览
   results?: ActionResult[]
+  refs?: ChatRef[]           // 用户 @ 引用的胶囊（随消息展示在气泡内）
   pending?: boolean
   error?: string
   quota?: boolean            // 402 ai_quota_exceeded：展示升级引导而非报错红条
   at?: number                // epoch ms；微信式居中时间戳用（旧持久化数据可能没有）
+}
+
+// @ 引用胶囊：type 决定图标；id 只在发送前的输入框 chips 里需要（气泡回放只有 type+label）
+interface ChatRef {
+  type: 'bean' | 'brew' | 'gear'
+  label: string
+  id?: string
+}
+
+// / 指令清单（原型定义的三条）
+const CHAT_COMMANDS = [
+  { cmd: '/instant', desc: '跳过卡片草稿确认，直接创建' },
+  { cmd: '/clear', desc: '清空当前页面的聊天记录（仅本机）' },
+  { cmd: '/showhistory', desc: '调取聊天记录，可加条数或日期（如 5 / 20260628）' },
+] as const
+
+const REF_TABS = [
+  { key: 'bean', label: '咖啡豆', btnLabel: '豆仓' },
+  { key: 'brew', label: '冲煮记录', btnLabel: '冲煮' },
+  { key: 'gear', label: '器具', btnLabel: '器具' },
+] as const
+type RefTab = (typeof REF_TABS)[number]['key']
+
+const GEAR_CATEGORY_LABEL: Record<string, string> = {
+  brewer: '冲煮器具', grinder: '磨豆机', filter_media: '过滤介质', water: '用水',
+}
+
+// 引用菜单里的一行（三类统一形态）
+interface RefItem { type: RefTab; id: string; label: string; meta: string }
+
+function RefTypeIcon({ type, size = 13 }: { type: ChatRef['type']; size?: number }) {
+  if (type === 'bean') return <BeanJar size={size} />
+  if (type === 'brew') return <DripperDrop size={size} />
+  return <Kettle size={size} />
 }
 
 // 微信式时间格式：今天 HH:mm；昨天；今年 M月D日；更早带年份
@@ -1047,7 +1083,7 @@ function uidFromToken(token: string | null): string | null {
 function persistTurns(key: string, sessionId: string | null, turns: ChatTurn[]) {
   try {
     const slim = turns
-      .filter(t => !t.pending)
+      .filter(t => !t.pending && t.role !== 'system') // system = 本地指令反馈，瞬时性提示不持久
       .slice(-MAX_STORED_TURNS)
       .map(({ images: _images, ...rest }) => rest)
     localStorage.setItem(key, JSON.stringify({ v: CHAT_STORE_VERSION, sessionId, turns: slim }))
@@ -1083,19 +1119,77 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
   const cachePaintedRef = useRef(false)
   const interactedRef = useRef(false)
 
-  // 「问 AI」讨论上下文：从冲煮记录详情带入，随下一条消息发给后端写进会话（AI 即拿到该记录全量参数）。
-  // 详情拉取只为显示豆名/日期；拉不到也不阻断——id 照常随消息发送，归属校验在后端。
-  const [brewContext, setBrewContext] = useState<{ id: string; label: string } | null>(null)
-  const brewContextRef = useRef<string | null>(null)
+  // ── @ 引用 / 指令输入区状态 ──────────────────────────────
+  const [chips, setChips] = useState<ChatRef[]>([])
+  const [menu, setMenu] = useState<null | 'slash' | 'ref'>(null)
+  const [refTab, setRefTab] = useState<RefTab>('bean')
+  const [refFromIcon, setRefFromIcon] = useState(false) // 工具栏按钮打开（不吃文本里的 @query）
+  const [hi, setHi] = useState(0)                       // 菜单键盘高亮索引
+  const [instantMode, setInstantMode] = useState(false) // /instant：跳过草稿确认直接创建
+  // 引用菜单数据：三类列表懒加载（首次打开时拉），失败可重试
+  const [refData, setRefData] = useState<{ bean: RefItem[]; brew: RefItem[]; gear: RefItem[] } | null>(null)
+  const [refLoading, setRefLoading] = useState(false)
+  const refLoadedRef = useRef(false)
+
+  useEffect(() => {
+    try { setInstantMode(localStorage.getItem('dc_instant_mode') === '1') } catch { /* 隐私模式忽略 */ }
+  }, [])
+
+  function setInstant(on: boolean) {
+    setInstantMode(on)
+    try { localStorage.setItem('dc_instant_mode', on ? '1' : '0') } catch { /* 忽略 */ }
+  }
+
+  async function loadRefData() {
+    if (refLoadedRef.current || refLoading) return
+    setRefLoading(true)
+    try {
+      const token = getToken()
+      const [beansList, records, equipment] = await Promise.all([
+        getBeans({}, token),
+        getRecords({ page_size: 50 }, token),
+        listEquipment(),
+      ])
+      const brewDate = (iso: string) => iso.slice(5, 10).replace('-', '/')
+      setRefData({
+        bean: beansList.map(b => ({
+          type: 'bean' as const,
+          id: b.bean_id,
+          label: b.name,
+          meta: [b.process, b.roaster, b.roast_date_text ? `烘焙 ${b.roast_date_text}` : null].filter(Boolean).join(' · '),
+        })),
+        brew: records.map(r => ({
+          type: 'brew' as const,
+          id: r.id,
+          label: `${brewDate(r.created_at)} ${r.bean_name ?? '未命名记录'}`,
+          meta: [r.device, r.ratio, r.water_temp_c != null ? `${r.water_temp_c}°C` : null, r.brew_time]
+            .filter(Boolean).join(' · '),
+        })),
+        gear: equipment.map(e => ({
+          type: 'gear' as const,
+          id: e.id,
+          label: e.name,
+          meta: GEAR_CATEGORY_LABEL[e.category] ?? e.category,
+        })),
+      })
+      refLoadedRef.current = true
+    } catch { /* 打开菜单时显示重试 */ } finally {
+      setRefLoading(false)
+    }
+  }
+
+  // 「问 AI」入口（冲煮详情 ?brew=<id>）：预置一个冲煮引用胶囊，与手动 @ 完全同构，可删。
+  // 不用 ref 挡重入（StrictMode 双跑会连第二次一起挡掉）：setChips 里按 id 判重即幂等。
   useEffect(() => {
     if (!linkedBrewId || isWizard) return
-    brewContextRef.current = linkedBrewId
     let cancelled = false
     getRecord(linkedBrewId, getToken())
       .then(r => {
         if (cancelled || !r) return
         const date = r.created_at.slice(5, 10).replace('-', '/')
-        setBrewContext({ id: r.id, label: `${date} ${r.bean_name ?? '未命名记录'}` })
+        setChips(cur => (cur.some(c => c.id === r.id) ? cur : [
+          ...cur, { type: 'brew', id: r.id, label: `${date} ${r.bean_name ?? '未命名记录'}` },
+        ]))
       })
       .catch(() => {})
     return () => { cancelled = true }
@@ -1142,9 +1236,11 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
   // 向导模式（记录 / 建豆卡）例外：不载历史，只 seed 一条 AI 引导语（客户端合成、不入服务端会话）；
   // 仍取回 sessionId 让本轮发送追加进同一条会话，事后在通用「Deepcoffee AI」里翻得到。
   useEffect(() => {
+    // 防重入挡板只在「真正完成」后置位：dev 的 StrictMode 会双跑 effect 并取消第一次的
+    // 异步请求，若一进来就置位，第二次挂载会被挡住导致历史永远加载不出来。
     if (restoredRef.current) return
-    restoredRef.current = true
     if (isWizard) {
+      restoredRef.current = true
       setMessages([{ role: 'assistant', text: isBean ? BEAN_WIZARD_GUIDE : BREW_WIZARD_GUIDE, at: Date.now() }])
       getCoffeaSession(getToken())
         .then(server => { if (server) setSessionId(server.session_id) })
@@ -1155,6 +1251,7 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
     ;(async () => {
       const server = await getCoffeaSession(getToken())
       if (cancelled) return
+      restoredRef.current = true
       if (server) {
         serverOkRef.current = true
         setSessionId(server.session_id)
@@ -1168,6 +1265,10 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
             results: t.results,
             at: t.at ?? undefined,
             images: t.images ?? undefined,
+            refs: t.refs && t.refs.length > 0
+              ? t.refs.filter((r): r is { type: ChatRef['type']; label: string } =>
+                  r.type === 'bean' || r.type === 'brew' || r.type === 'gear')
+              : undefined,
           })))
         }
       }
@@ -1246,9 +1347,241 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
     }
   }
 
+  // ── @ 引用 / 指令菜单交互 ──────────────────────────────
+  // 打字路径的过滤词：@ 菜单取最后一个 @ 之后的文字；/ 菜单取 / 之后的文字
+  function menuQuery(): string {
+    if (menu === 'slash') return input.slice(1).trim().toLowerCase()
+    if (menu === 'ref' && !refFromIcon) {
+      const i = input.lastIndexOf('@')
+      return i >= 0 ? input.slice(i + 1).trim().toLowerCase() : ''
+    }
+    return ''
+  }
+
+  function filteredCommands() {
+    const q = menuQuery()
+    return CHAT_COMMANDS.filter(c => !q || c.cmd.slice(1).toLowerCase().startsWith(q) || c.desc.toLowerCase().includes(q))
+  }
+
+  function filteredRefs(): RefItem[] {
+    const q = menuQuery()
+    const list = refData?.[refTab] ?? []
+    return list.filter(r => !q || r.label.toLowerCase().includes(q) || r.meta.toLowerCase().includes(q))
+  }
+
+  // 勾选/取消一条引用（多选，菜单保持打开）；打字路径选中后把文本里的 @query 截掉
+  function toggleChip(item: RefItem) {
+    const exists = chips.some(c => c.id === item.id)
+    setChips(cur => (exists ? cur.filter(c => c.id !== item.id) : [...cur, { type: item.type, id: item.id, label: item.label }]))
+    if (!exists && !refFromIcon) {
+      const i = input.lastIndexOf('@')
+      if (i >= 0) setInput(input.slice(0, i))
+    }
+    taRef.current?.focus()
+  }
+
+  function openRefMenu(tab: RefTab) {
+    if (menu === 'ref' && refTab === tab) {
+      setMenu(null)
+    } else {
+      setMenu('ref'); setRefTab(tab); setRefFromIcon(true); setHi(0)
+      void loadRefData()
+    }
+    taRef.current?.focus()
+  }
+
+  function handleInputChange(v: string) {
+    let nextMenu = menu
+    let nextFromIcon = refFromIcon
+    if (v.startsWith('/') && !v.includes('\n') && !v.includes(' ')) {
+      nextMenu = 'slash'
+    } else if (nextMenu === 'slash') {
+      nextMenu = null
+    }
+    const atIdx = v.lastIndexOf('@')
+    if (v.endsWith('@')) {
+      nextMenu = 'ref'; nextFromIcon = false
+      void loadRefData()
+    } else if (nextMenu === 'ref' && !nextFromIcon && (atIdx < 0 || v.slice(atIdx + 1).includes(' '))) {
+      nextMenu = null
+    }
+    setInput(v)
+    if (nextMenu !== menu) { setMenu(nextMenu); setHi(0) }
+    if (nextFromIcon !== refFromIcon) setRefFromIcon(nextFromIcon)
+  }
+
+  function handleComposerKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (menu) {
+      const list = menu === 'slash' ? filteredCommands() : filteredRefs()
+      const n = Math.max(list.length, 1)
+      if (e.key === 'ArrowDown') { e.preventDefault(); setHi(h => (h + 1) % n); return }
+      if (e.key === 'ArrowUp') { e.preventDefault(); setHi(h => (h - 1 + n) % n); return }
+      if (e.key === 'Escape') { setMenu(null); return }
+      if (e.key === 'Enter' && list.length > 0) {
+        e.preventDefault()
+        const item = list[Math.min(hi, list.length - 1)]
+        if (menu === 'slash') pickCommand(item as (typeof CHAT_COMMANDS)[number])
+        else toggleChip(item as RefItem)
+        return
+      }
+      if (e.key === 'Tab' && menu === 'ref') {
+        e.preventDefault()
+        const order: RefTab[] = ['bean', 'brew', 'gear']
+        setRefTab(order[(order.indexOf(refTab) + 1) % 3]); setHi(0)
+        return
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); return }
+    if (e.key === 'Backspace' && !input && chips.length > 0) {
+      setChips(cur => cur.slice(0, -1))
+    }
+  }
+
+  // ── / 指令 ──────────────────────────────
+  // 本地系统消息条（指令反馈；不发服务端、不写本地缓存）
+  function addSystem(text: string) {
+    setMessages(cur => [...cur, { role: 'system', text, at: Date.now() }])
+  }
+
+  function pickCommand(c: (typeof CHAT_COMMANDS)[number]) {
+    if (c.cmd === '/showhistory') {
+      // 支持可选参数：先填入等待补充（如条数 / 日期）
+      setInput('/showhistory '); setMenu(null); setHi(0)
+      taRef.current?.focus()
+      return
+    }
+    runCommand(c.cmd)
+    taRef.current?.focus()
+  }
+
+  // 执行指令；返回 true 表示这句话已按指令处理（不再发给 AI）
+  function runCommand(raw: string): boolean {
+    const parts = raw.trim().split(/\s+/)
+    const name = (parts[0] || '').toLowerCase()
+    const arg = parts[1] || ''
+
+    if (name === '/instant') {
+      setInstant(true)
+      setInput(''); setMenu(null); setHi(0)
+      addSystem('⚡ Instant 模式已开启：卡片将跳过草稿确认，直接创建')
+      return true
+    }
+    if (name === '/clear') {
+      // 已拍板语义：只清本机显示。服务端历史与 AI 记忆不动，刷新后可恢复。
+      setMessages([])
+      setVisibleCount(INITIAL_VISIBLE_MSGS)
+      setInput(''); setMenu(null); setHi(0)
+      addSystem('已清空本页显示（仅本机，刷新后可从云端恢复）')
+      return true
+    }
+    if (name === '/showhistory') {
+      setInput(''); setMenu(null); setHi(0)
+      const total = messages.length
+      if (!arg) {
+        setVisibleCount(total)
+        addSystem(`已展开全部聊天记录（共 ${total} 条）`)
+      } else if (/^\d{8}$/.test(arg)) {
+        const y = Number(arg.slice(0, 4)), mo = Number(arg.slice(4, 6)), d = Number(arg.slice(6, 8))
+        const dayStart = new Date(y, mo - 1, d).getTime()
+        const dayEnd = dayStart + 24 * 3600 * 1000
+        const idx = messages.findIndex(m => m.at && m.at >= dayStart && m.at < dayEnd)
+        const dateText = `${y}/${String(mo).padStart(2, '0')}/${String(d).padStart(2, '0')}`
+        if (idx >= 0) {
+          setVisibleCount(total - idx)
+          addSystem(`已调取 ${dateText} 起的聊天记录，往上滚动查看`)
+        } else {
+          addSystem(`没有找到 ${dateText} 的聊天记录（云端保留最近 80 条）`)
+        }
+      } else if (/^\d+$/.test(arg)) {
+        const n = Math.max(1, Math.min(Number(arg), total))
+        setVisibleCount(n)
+        addSystem(`已显示最近 ${n} 条聊天记录`)
+      } else {
+        addSystem(`参数无法识别：${arg}（支持条数如 5，或日期如 20260628）`)
+      }
+      return true
+    }
+    return false
+  }
+
+  // ── Instant 自动确认 ──────────────────────────────
+  // 按 turn 的时间戳定位消息（异步确认期间用户可能又发了消息，下标会漂移），
+  // uiStateId 直接取自传入的 result（不读可能过期的 messages 闭包）。
+  async function patchTurnResult(
+    turnAt: number | undefined,
+    resIdx: number,
+    result: ActionResult,
+    patch: Record<string, unknown>,
+    message?: string,
+  ) {
+    const uiStateId = typeof result.output?.ui_state_id === 'string' ? result.output.ui_state_id : null
+    setMessages(cur => cur.map(m => {
+      if (m.role !== 'assistant' || m.at !== turnAt || !m.results) return m
+      let nextText = m.text
+      const results = m.results.map((r, j) => {
+        if (j !== resIdx) return r
+        if (message) {
+          const oldMessage = r.message?.trim()
+          if (oldMessage && nextText?.includes(oldMessage)) {
+            nextText = nextText.replace(oldMessage, message)
+          } else if (!nextText?.trim()) {
+            nextText = message
+          }
+        }
+        return { ...r, message: message ?? r.message, output: { ...(r.output ?? {}), ...patch } }
+      })
+      return { ...m, text: nextText, results }
+    }))
+    if (uiStateId) {
+      try {
+        await patchCoffeaSessionResult(uiStateId, patch, message, getToken())
+      } catch (err) {
+        console.warn('Failed to persist Coffea card state', err)
+      }
+    }
+  }
+
+  // 拿到 AI 结果后，把可一步到位的草稿直接确认落库（等同用户立即点了「保存」）。
+  // 豆卡草稿直接建；冲煮草稿仅在豆名精确匹配到已有豆卡时自动确认（已拍板），否则保留草稿卡。
+  async function instantConfirmResults(turn: ChatTurn) {
+    const results = turn.results ?? []
+    const token = getToken()
+    let beansList: Bean[] | null = null
+    for (let j = 0; j < results.length; j++) {
+      const r = results[j]
+      const output = r.output ?? {}
+      const draft = output.draft as Record<string, unknown> | undefined
+      if (!draft || output.saved_bean_id || output.saved_record_id || output.ignored) continue
+      try {
+        if (r.type === 'create_or_update_bean_card' || r.type === 'read_bean_card_image') {
+          const created = await confirmBean(
+            sanitizeBeanDraft(draft as BeanDraft),
+            typeof output.raw_input === 'string' ? output.raw_input : undefined,
+            token,
+          )
+          await patchTurnResult(turn.at, j, r, { saved_bean_id: created.bean_id, instant_saved: true }, '⚡ Instant：已直接保存到豆仓。')
+        } else if (r.type === 'brew_record_parse') {
+          if (!beansList) beansList = await getBeans({}, token)
+          const name = typeof draft.bean_name === 'string' ? draft.bean_name.trim() : ''
+          const match = name ? beansList.find(b => b.name.trim() === name) : undefined
+          if (!match) continue // 匹配不到豆卡：保留草稿卡人工补
+          const res = await confirmBrew(
+            draft,
+            typeof output.raw_input === 'string' ? output.raw_input : undefined,
+            match.bean_id,
+            token,
+          )
+          await patchTurnResult(turn.at, j, r, { saved_record_id: res.brew_id, saved_recap: res.recap, instant_saved: true }, '⚡ Instant：已直接保存到冲煮记录。')
+        }
+      } catch { /* 确认失败（缺必填等）：保留草稿卡让用户手动处理 */ }
+    }
+  }
+
   async function send(text?: string) {
     const t = (text ?? input).trim()
-    if ((!t && pendingImages.length === 0) || sending || preparingImages) return
+    // / 开头的输入先按指令解析（菜单开着时 Enter 已被菜单拦截，这里处理直接回车/点发送）
+    if (t.startsWith('/') && runCommand(t)) return
+    if ((!t && pendingImages.length === 0 && chips.length === 0) || sending || preparingImages) return
     interactedRef.current = true // 此后迟到的历史加载不再覆盖进行中的对话
     const images = pendingImages
     const attachments: CoffeaAttachment[] = images.map(d => ({
@@ -1256,13 +1589,18 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
       data_url: d,
       mime_type: dataUrlMime(d),
     }))
+    // @ 引用随本条消息发出并从输入框清掉；只发引用不打字时用占位文本（后端要求非空消息）
+    const sentChips = chips
+    const messageText = t || (sentChips.length > 0 ? '（引用了以下记录）' : t)
 
     setInput('')
     setPendingImages([])
+    setChips([])
+    setMenu(null)
     setSending(true)
     setMessages(cur => [
       ...cur,
-      { role: 'user', text: t, images, at: Date.now() },
+      { role: 'user', text: messageText, images, refs: sentChips.length > 0 ? sentChips : undefined, at: Date.now() },
       { role: 'assistant', pending: true },
     ])
 
@@ -1271,25 +1609,21 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
     // 自动超时：网络卡住/请求丢失时别让界面永久转圈（区别于用户手动「停止」）。
     // 带图轮要走视觉模型（较慢），给足时间，避免后端其实成功了前端却先判超时。
     const timeout = setTimeout(() => controller.abort(new DOMException('timeout', 'TimeoutError')), 150_000)
-    const ctxBrewId = brewContextRef.current
     try {
       const res = await sendCoffeaMessage(
         {
-          message: t,
+          message: messageText,
           session_id: sessionId,
           attachments,
           ...(isBean ? { mode: 'bean_create' as const } : {}),
-          ...(ctxBrewId ? { brew_record_id: ctxBrewId } : {}),
+          ...(sentChips.length > 0
+            ? { references: sentChips.filter(c => c.id).map(c => ({ type: c.type, id: c.id! })) }
+            : {}),
         },
         getToken(),
         controller.signal,
       )
       setSessionId(res.session_id)
-      // 上下文已写入服务端会话，后续消息不必再带；提示条使命完成即收起。
-      if (ctxBrewId) {
-        brewContextRef.current = null
-        setBrewContext(null)
-      }
 
       // reply 是后端组装好的主回复；results 只作为动作明细展示，不再由前端决定主气泡正文。
       const hasResultContent = res.results.some(
@@ -1307,6 +1641,10 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
         next[next.length - 1] = turn
         return next
       })
+      // Instant 模式：把本轮可一步到位的草稿直接确认（按 turn 时间戳定位，不依赖下标）
+      if (instantMode && turn.results?.some(r => r.output?.draft)) {
+        void instantConfirmResults(turn)
+      }
     } catch (err) {
       // abort 分两种：自动超时 vs 用户手动「停止」。后端不支持中途取消，
       // 本次请求服务端仍会跑完并计入额度，停止/超时只是前端不再等待结果。
@@ -1443,7 +1781,11 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
             }
             showTime = prevAt === undefined || m.at - prevAt > TIME_GAP_MS
           }
-          const bubble = m.role === 'user' ? (
+          const bubble = m.role === 'system' ? (
+            <div className="flex justify-center">
+              <span className="text-xs text-dc-text-3 bg-dc-subtle rounded-full px-3.5 py-1.5">{m.text}</span>
+            </div>
+          ) : m.role === 'user' ? (
             <div className="flex gap-3 justify-end">
               <div className="space-y-2 max-w-lg">
                 {m.images && m.images.length > 0 && (
@@ -1461,9 +1803,19 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
                     ))}
                   </div>
                 )}
-                {m.text && (
-                  <div className="bg-dc-accent text-white text-sm px-4 py-3 rounded-2xl rounded-br-sm whitespace-pre-wrap break-words">
-                    {m.text}
+                {(m.text || (m.refs && m.refs.length > 0)) && (
+                  <div className="bg-dc-accent text-white text-sm px-4 py-3 rounded-[18px_4px_18px_18px] whitespace-pre-wrap break-words space-y-2">
+                    {m.refs && m.refs.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {m.refs.map((ref, j) => (
+                          <span key={j} className="inline-flex items-center gap-1 bg-white/20 rounded-lg px-2 py-0.5 text-xs">
+                            <RefTypeIcon type={ref.type} size={12} />
+                            @{ref.label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {m.text && <span>{m.text}</span>}
                   </div>
                 )}
               </div>
@@ -1484,7 +1836,7 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
               ) : (
                 <div className="space-y-3 max-w-lg w-full">
                   {m.text && (
-                    <div className="bg-white border border-dc-border text-sm px-4 py-3 rounded-2xl rounded-tl-sm text-dc-text-1 leading-relaxed">
+                    <div className="bg-white border border-dc-border text-sm px-4 py-3 rounded-[4px_18px_18px_18px] text-dc-text-1 leading-relaxed">
                       <ChatMarkdown text={m.text} />
                     </div>
                   )}
@@ -1545,25 +1897,82 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
       </div>
       </div>
 
-      {/* Input bar：ChatGPT 式圆角胶囊卡片——桌面居中限宽、底部留白抬高，「+」上传在框内 */}
+      {/* Input bar：白色大圆角卡片——chips / 多行输入 / 工具栏（引用按钮 + Instant + 发送） */}
       <div className="px-4 sm:px-6 pb-3 sm:pb-6 pt-1 bg-dc-bg">
-        <div className="max-w-3xl mx-auto">
-          {brewContext && (
-            <div className="flex items-center gap-2 mb-2 text-xs text-dc-text-2 bg-dc-accent-light border border-dc-accent/20 rounded-lg px-3 py-2">
-              <MessageSquare size={13} className="text-dc-accent flex-shrink-0" />
-              <span className="truncate">正在讨论：{brewContext.label} 的冲煮记录</span>
-              <button
-                onClick={() => { setBrewContext(null); brewContextRef.current = null }}
-                className="ml-auto text-dc-text-3 hover:text-dc-text-1 flex-shrink-0"
-                aria-label="取消关联这条冲煮记录"
-              >
-                <X size={13} />
-              </button>
+        <div className="max-w-3xl mx-auto relative">
+
+          {/* ／ 指令菜单 */}
+          {menu === 'slash' && (
+            <div className="absolute bottom-full left-0 right-0 mb-2 bg-white border border-dc-border rounded-2xl shadow-lg p-2 z-20">
+              <div className="px-3 pt-1.5 pb-1 text-xs text-dc-text-3 tracking-wide">指令</div>
+              {filteredCommands().map((c, i) => (
+                <button
+                  key={c.cmd}
+                  onClick={() => pickCommand(c)}
+                  onMouseEnter={() => setHi(i)}
+                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left ${i === hi ? 'bg-dc-subtle' : ''}`}
+                >
+                  <span className="text-sm font-semibold text-dc-text-1 font-mono">{c.cmd}</span>
+                  <span className="text-xs text-dc-text-3">{c.desc}</span>
+                </button>
+              ))}
+              {filteredCommands().length === 0 && (
+                <div className="px-3 py-2.5 text-xs text-dc-text-3">没有匹配的指令</div>
+              )}
             </div>
           )}
-          <div className="bg-white border border-dc-border rounded-2xl shadow-sm px-2.5 py-2 focus-within:border-dc-accent transition-colors">
+
+          {/* @ 引用选择器（咖啡豆 / 冲煮记录 / 器具，可多选） */}
+          {menu === 'ref' && (
+            <div className="absolute bottom-full left-0 right-0 mb-2 bg-white border border-dc-border rounded-2xl shadow-lg p-2 z-20">
+              <div className="flex gap-1 px-1 pt-1 pb-2 items-center">
+                {REF_TABS.map(tab => (
+                  <button
+                    key={tab.key}
+                    onClick={() => { setRefTab(tab.key); setHi(0) }}
+                    className={`text-xs font-semibold px-3 py-1.5 rounded-lg transition-colors ${
+                      refTab === tab.key ? 'bg-dc-accent-light text-dc-accent' : 'text-dc-text-3 hover:bg-dc-subtle'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+                <span className="ml-auto pr-2 text-xs text-dc-text-3 hidden sm:inline">可多选 · ↑↓ 选择 · Enter 勾选 · Tab 切换 · Esc 关闭</span>
+              </div>
+              <div className="max-h-64 overflow-y-auto">
+                {refLoading && !refData && (
+                  <div className="px-3 py-2.5 text-xs text-dc-text-3">加载中…</div>
+                )}
+                {!refLoading && !refData && (
+                  <button onClick={() => { refLoadedRef.current = false; void loadRefData() }} className="px-3 py-2.5 text-xs text-dc-accent hover:underline">
+                    加载失败，点击重试
+                  </button>
+                )}
+                {filteredRefs().map((ref, i) => {
+                  const selected = chips.some(c => c.id === ref.id)
+                  return (
+                    <button
+                      key={ref.id}
+                      onClick={() => toggleChip(ref)}
+                      onMouseEnter={() => setHi(i)}
+                      className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left ${i === hi ? 'bg-dc-subtle' : ''}`}
+                    >
+                      <span className="text-sm font-medium text-dc-text-1 truncate">{ref.label}</span>
+                      {ref.meta && <span className="text-xs text-dc-text-3 truncate flex-shrink min-w-0">{ref.meta}</span>}
+                      <span className="ml-auto text-dc-accent text-sm font-bold flex-shrink-0 w-4">{selected ? '✓' : ''}</span>
+                    </button>
+                  )
+                })}
+                {refData && filteredRefs().length === 0 && (
+                  <div className="px-3 py-2.5 text-xs text-dc-text-3">没有匹配的记录</div>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="bg-white border-[1.5px] border-dc-border rounded-[22px] shadow-sm px-3 pt-2.5 pb-2 focus-within:border-dc-accent transition-colors">
             {(pendingImages.length > 0 || preparingImages) && (
-              <div className="flex flex-wrap gap-2 px-1.5 pt-1.5 pb-2">
+              <div className="flex flex-wrap gap-2 px-1 pb-2">
                 {pendingImages.map((src, i) => (
                   <div key={i} className="relative">
                     <img src={src} alt="待发送" className="w-16 h-16 object-cover rounded-lg border border-dc-border" />
@@ -1582,45 +1991,102 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
                 )}
               </div>
             )}
-            <div className="flex gap-1.5 items-end">
+
+            {/* @ 引用胶囊（输入框内） */}
+            {chips.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 px-1 pb-2">
+                {chips.map(chip => (
+                  <span
+                    key={chip.id ?? chip.label}
+                    className="inline-flex items-center gap-1.5 bg-dc-accent-light border border-dc-accent/20 rounded-xl pl-2.5 pr-1.5 py-1 text-xs font-medium text-dc-accent"
+                  >
+                    <RefTypeIcon type={chip.type} size={13} />
+                    @{chip.label}
+                    <button
+                      onClick={() => setChips(cur => cur.filter(c => c.id !== chip.id))}
+                      className="w-4 h-4 rounded-full flex items-center justify-center text-dc-accent/60 hover:bg-dc-accent/10 hover:text-dc-accent"
+                      aria-label={`移除引用 ${chip.label}`}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <textarea
+              ref={taRef}
+              value={input}
+              onChange={e => handleInputChange(e.target.value)}
+              onKeyDown={handleComposerKeyDown}
+              disabled={sending}
+              rows={1}
+              className="w-full resize-none bg-transparent border-0 focus:outline-none text-sm leading-relaxed px-1 py-1.5 max-h-40 overflow-y-auto placeholder:text-dc-text-3 disabled:opacity-50 disabled:cursor-not-allowed"
+              placeholder={sending ? 'Coffea 思考中…' : preparingImages ? '图片处理中…' : '关于咖啡的一切，都可以问我'}
+            />
+
+            {/* 工具栏：上传 + 三类引用按钮 | 提示 | Instant 胶囊 + 发送 */}
+            <div className="flex items-center gap-0.5 pt-1">
               <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={e => handleFiles(e.target.files)} />
               <button
                 onClick={() => fileRef.current?.click()}
                 disabled={sending || preparingImages}
                 title="上传图片"
                 aria-label="上传图片"
-                className="text-dc-text-2 hover:text-dc-accent hover:bg-dc-subtle rounded-full p-2 flex-shrink-0 disabled:opacity-40 transition-colors"
+                className="text-dc-text-2 hover:text-dc-accent hover:bg-dc-subtle rounded-lg p-2 flex-shrink-0 disabled:opacity-40 transition-colors"
               >
-                <Plus size={20} />
+                <Plus size={19} />
               </button>
-              <textarea
-                ref={taRef}
-                value={input}
-                onChange={e => setInput(e.target.value)}
-                onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() } }}
-                disabled={sending}
-                rows={1}
-                className="flex-1 resize-none bg-transparent border-0 focus:outline-none text-sm leading-relaxed py-2 max-h-40 overflow-y-auto placeholder:text-dc-text-3 disabled:opacity-50 disabled:cursor-not-allowed"
-                placeholder={sending ? 'Coffea 思考中…' : preparingImages ? '图片处理中…' : '关于咖啡的一切，都可以问我'}
-              />
-              {sending ? (
+              {REF_TABS.map(tab => (
                 <button
-                  onClick={stopSending}
-                  title="停止"
-                  className="btn-primary rounded-full p-2 flex-shrink-0"
+                  key={tab.key}
+                  onClick={() => openRefMenu(tab.key)}
+                  title={`引用${tab.label}`}
+                  className={`flex items-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold transition-colors ${
+                    menu === 'ref' && refTab === tab.key
+                      ? 'bg-dc-accent-light text-dc-accent'
+                      : 'text-dc-text-2 hover:bg-dc-subtle hover:text-dc-accent'
+                  }`}
                 >
-                  <Square size={15} fill="currentColor" />
+                  <RefTypeIcon type={tab.key} size={16} />
+                  <span className="hidden sm:inline">{tab.btnLabel}</span>
                 </button>
-              ) : (
-                <button
-                  onClick={() => send()}
-                  disabled={preparingImages || (!input.trim() && pendingImages.length === 0)}
-                  title="发送"
-                  className="btn-primary rounded-full p-2 flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  <Send size={15} />
-                </button>
-              )}
+              ))}
+              <span className="ml-2 text-xs text-dc-text-3 hidden md:inline">输入 @ 引用记录 · / 调用指令 · Shift+Enter 换行</span>
+
+              <div className="ml-auto flex items-center gap-2 flex-shrink-0">
+                {/* Instant 模式标记：比 @ 胶囊更淡的中性色，明显区别于引用胶囊 */}
+                {instantMode && (
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-dc-subtle/70 pl-2.5 pr-1.5 py-1 text-xs text-dc-text-3">
+                    Instant
+                    <button
+                      onClick={() => { setInstant(false); addSystem('Instant 模式已关闭'); taRef.current?.focus() }}
+                      title="关闭 Instant 模式"
+                      className="w-4 h-4 rounded-full flex items-center justify-center hover:bg-dc-border hover:text-dc-text-1"
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                )}
+                {sending ? (
+                  <button
+                    onClick={stopSending}
+                    title="停止"
+                    className="btn-primary rounded-full p-2"
+                  >
+                    <Square size={15} fill="currentColor" />
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => send()}
+                    disabled={preparingImages || (!input.trim() && pendingImages.length === 0 && chips.length === 0)}
+                    title="发送"
+                    className="btn-primary rounded-full p-2 disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <Send size={15} />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
           <p className="text-center text-xs text-dc-text-3 mt-2">Coffea 也可能会犯错。请核查关键信息。</p>

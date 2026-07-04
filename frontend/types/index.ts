@@ -516,13 +516,21 @@ export interface CoffeaSessionState {
   active_equipment_id?: string | null
 }
 
+// 输入框 @ 引用的一条记录（豆卡 / 冲煮记录 / 器具）
+export interface CoffeaReference {
+  type: 'bean' | 'brew' | 'gear'
+  id: string
+}
+
 export interface CoffeaMessageRequest {
   message: string
   session_id?: string | null
   attachments?: CoffeaAttachment[]
   // 向导模式提示：'bean_create' 时后端确定性走文字建豆卡（供「AI 新增豆卡」向导用）
   mode?: 'bean_create'
-  // 从冲煮记录详情「问 AI」进入：后端把该记录设为会话讨论上下文（AI 拿到全量参数）
+  // 本轮 @ 引用的记录：后端校验归属后全量注入 AI 上下文并更新会话 active 实体
+  references?: CoffeaReference[]
+  // （已由 references 取代，保留兼容）等价于一条 brew 引用
   brew_record_id?: string | null
 }
 

@@ -1107,6 +1107,7 @@ async def _run_coach(
         active_equipment=ctx.get("equipment"),
         active_recipe=ctx.get("recipe"),
         entity_inventory=ctx.get("inventory"),
+        referenced_records=ctx.get("references"),
         image_urls=image_urls,
         taste_feedback=(session_state or {}).get("taste_feedback"),
         history=history,
