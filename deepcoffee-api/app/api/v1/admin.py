@@ -14,6 +14,7 @@ from app.models.tables import InviteCode, Proposal as ProposalORM, UserAiQuotaSe
 from app.repositories.admin_audit import admin_audit_repository
 from app.repositories.candidates import candidate_repository
 from app.repositories.entities import entity_repository
+from app.repositories.feedback import feedback_repository
 from sqlalchemy import func, select
 
 from app.repositories.invites import InviteAlreadyUsedError, InviteRepository
@@ -43,6 +44,7 @@ from app.schemas.entity import (
     EntityRenameRequest,
     PublicEntity,
 )
+from app.schemas.feedback import Feedback, FeedbackUpdateRequest
 from app.schemas.proposal import Proposal, ProposalMarkAppliedRequest, ProposalReviewRequest
 from app.services.candidate_service import candidate_service
 from app.services.knowledge_service import KnowledgeService, get_knowledge_service
@@ -515,3 +517,59 @@ async def rename_entity(
     if result is None:
         raise AppError(404, "entity_not_found", "实体不存在。")
     return result
+
+
+@router.get("/feedback", response_model=list[Feedback])
+async def list_feedback(
+    status: str | None = Query(default=None),
+    type: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    _admin: AuthenticatedUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> list[Feedback]:
+    items = await feedback_repository.list(session, status=status, type=type)
+    start = (page - 1) * page_size
+    return items[start : start + page_size]
+
+
+@router.get("/feedback/{feedback_id}", response_model=Feedback)
+async def get_feedback(
+    feedback_id: str,
+    _admin: AuthenticatedUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> Feedback:
+    feedback = await feedback_repository.get(session, feedback_id)
+    if not feedback:
+        raise AppError(404, "feedback_not_found", "Feedback not found.")
+    return feedback
+
+
+@router.post("/feedback/{feedback_id}/resolve", response_model=Feedback)
+async def resolve_feedback(
+    feedback_id: str,
+    payload: FeedbackUpdateRequest,
+    _admin: AuthenticatedUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> Feedback:
+    feedback = await feedback_repository.update_status(
+        session, feedback_id, status="resolved", admin_note=payload.admin_note
+    )
+    if not feedback:
+        raise AppError(404, "feedback_not_found", "Feedback not found.")
+    return feedback
+
+
+@router.post("/feedback/{feedback_id}/ignore", response_model=Feedback)
+async def ignore_feedback(
+    feedback_id: str,
+    payload: FeedbackUpdateRequest,
+    _admin: AuthenticatedUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> Feedback:
+    feedback = await feedback_repository.update_status(
+        session, feedback_id, status="ignored", admin_note=payload.admin_note
+    )
+    if not feedback:
+        raise AppError(404, "feedback_not_found", "Feedback not found.")
+    return feedback

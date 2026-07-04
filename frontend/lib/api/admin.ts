@@ -145,6 +145,19 @@ export interface EntityDuplicatesResponse {
   mixed_names: PublicEntity[] // 仍是中英混合主名、建议规范的实体
 }
 
+export interface Feedback {
+  id: string
+  user_id: string
+  type: 'general' | 'bug'
+  content: string
+  screenshot_url?: string | null
+  context: Record<string, unknown>
+  status: 'open' | 'resolved' | 'ignored'
+  admin_note?: string | null
+  created_at: string
+  updated_at: string
+}
+
 export interface KnowledgeReloadResult {
   article_count: number
   public_article_count: number
@@ -283,6 +296,25 @@ export function renameEntity(entityId: string, canonicalName: string, note?: str
     method: 'POST',
     body: JSON.stringify({ canonical_name: canonicalName, reviewer_note: note ?? null }),
   })
+}
+
+// ── Review: feedback ────────────────────────────────────────────────────────
+
+export function listFeedback(params?: { status?: string; type?: string; page?: number }): Promise<Feedback[]> {
+  const q = new URLSearchParams()
+  if (params?.status) q.set('status', params.status)
+  if (params?.type) q.set('type', params.type)
+  if (params?.page) q.set('page', String(params.page))
+  const qs = q.toString()
+  return apiFetch(`/admin/feedback${qs ? `?${qs}` : ''}`)
+}
+
+export function resolveFeedback(id: string, note?: string): Promise<Feedback> {
+  return apiFetch(`/admin/feedback/${id}/resolve`, { method: 'POST', body: JSON.stringify({ admin_note: note ?? null }) })
+}
+
+export function ignoreFeedback(id: string, note?: string): Promise<Feedback> {
+  return apiFetch(`/admin/feedback/${id}/ignore`, { method: 'POST', body: JSON.stringify({ admin_note: note ?? null }) })
 }
 
 // ── Knowledge ops ───────────────────────────────────────────────────────────

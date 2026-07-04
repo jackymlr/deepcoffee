@@ -472,6 +472,23 @@ class ProposalAuditEvent(Base):
     proposal: Mapped["Proposal"] = relationship(back_populates="audit")
 
 
+class Feedback(Base):
+    __tablename__ = "user_feedback"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    type: Mapped[str] = mapped_column(String, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    screenshot_url: Mapped[str | None] = mapped_column(String)
+    context: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}", nullable=False)
+    status: Mapped[str] = mapped_column(String, default="open", server_default="open", nullable=False, index=True)
+    admin_note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class CandidateFact(Base):
     __tablename__ = "candidate_facts"
 

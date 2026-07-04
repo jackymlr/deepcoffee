@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1 import admin, auth, beans, billing, brew, coffea, equipment, health, knowledge, proposals
+from app.api.v1 import admin, auth, beans, billing, brew, coffea, equipment, feedback, health, knowledge, proposals
 from app.core.config import Settings, get_settings
 from app.core.db import create_all
 from app.core.errors import register_error_handlers
@@ -61,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(coffea.router, prefix=settings.api_prefix)
     app.include_router(knowledge.router, prefix=settings.api_prefix)
     app.include_router(proposals.router, prefix=settings.api_prefix)
+    app.include_router(feedback.router, prefix=settings.api_prefix)
     app.include_router(admin.router, prefix=settings.api_prefix)
 
     return app

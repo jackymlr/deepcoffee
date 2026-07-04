@@ -4,8 +4,9 @@ import { usePathname, useRouter } from 'next/navigation'
 import { useState, useEffect, useCallback } from 'react'
 import {
   MessageCircle, BookOpen, ClipboardList,
-  Settings, LayoutGrid, Menu, X, ShieldCheck, Wrench,
+  Settings, LayoutGrid, Menu, X, ShieldCheck, Wrench, MessageSquareWarning,
 } from 'lucide-react'
+import FeedbackModal from '@/components/FeedbackModal'
 import InviteGateModal from '@/components/InviteGateModal'
 import { ProfileContext } from '@/components/ProfileContext'
 import { getUserProfile, getUserQuota } from '@/lib/api/user'
@@ -36,6 +37,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const path = usePathname()
   const router = useRouter()
   const [open, setOpen] = useState(false)
+  const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [profile, setProfile] = useState<UserProfile | null>(null)
   const [quota, setQuota] = useState<UserQuota | null>(null)
   const [accountLoading, setAccountLoading] = useState(true)
@@ -181,6 +183,13 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
       {/* Quota / User */}
       <div className="p-3 border-t border-dc-border space-y-2 flex-shrink-0">
+        <button
+          onClick={() => setFeedbackOpen(true)}
+          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-dc-text-2 hover:bg-dc-subtle hover:text-dc-text-1 transition-colors"
+        >
+          <MessageSquareWarning size={16} strokeWidth={1.8} />
+          反馈问题 / 建议
+        </button>
         <div className="px-3 py-2.5 rounded-lg bg-dc-subtle">
           <div className="flex justify-between items-center">
             <span className="text-xs text-dc-text-3">本月 AI 用量</span>
@@ -240,6 +249,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           if (token) getUserProfile(token).then(setProfile).catch(() => {})
         }} />
       )}
+
+      {feedbackOpen && <FeedbackModal onClose={() => setFeedbackOpen(false)} />}
 
       {/* Desktop sidebar */}
       <aside className="hidden md:flex w-52 flex-shrink-0 flex-col border-r border-dc-border bg-white">
