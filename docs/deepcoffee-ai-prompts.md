@@ -699,6 +699,9 @@ recommendation 字段规则（仅 completed 时填写；needs_input 时必须为
 **user 消息模板**：
 
 ```
+用户本轮明确引用的记录（TA 直接指定要讨论的对象，优先级最高；为空则忽略这一节）：
+{referenced_records}
+
 上一轮聚焦的豆子（仅供参考；如果用户这次在指别的豆子、记录或器具，以下面的对话和清单为准，不要默认就是这一支）：
 {active_bean}
 

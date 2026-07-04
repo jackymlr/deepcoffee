@@ -74,7 +74,7 @@ export async function sendCoffeaMessage(
         session_id: req.session_id ?? null,
         attachments: req.attachments ?? [],
         ...(req.mode ? { mode: req.mode } : {}),
-        ...(req.brew_record_id ? { brew_record_id: req.brew_record_id } : {}),
+        ...(req.references && req.references.length > 0 ? { references: req.references } : {}),
       }),
     })
   }
@@ -87,6 +87,7 @@ export interface CoffeaSessionTurn {
   results?: ActionResult[]
   at?: number | null
   images?: string[]
+  refs?: { type: string; label: string }[]  // 用户 @ 引用的胶囊（气泡回放）
 }
 
 export interface CoffeaSessionHistory {

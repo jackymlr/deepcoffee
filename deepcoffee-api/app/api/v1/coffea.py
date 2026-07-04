@@ -33,6 +33,7 @@ from app.schemas.coffea import (
     ActionResult,
     CoffeaMessageRequest,
     CoffeaMessageResponse,
+    CoffeaReference,
     CoffeaResultPatchRequest,
     CoffeaResultPatchResponse,
     CoffeaSessionHistory,
@@ -419,27 +420,45 @@ async def post_message(
 
     attachments = [a.model_dump(exclude_none=True) for a in payload.attachments]
 
-    # 「问 AI」上下文插槽：从冲煮记录详情进入时，把该记录（连同它的豆卡）设为会话的
-    # active 实体，本轮起冲煮教练即拿到这条记录的全量参数（含分段注水 / 评分 / 备注）。
-    # 归属校验：不是本人的记录直接忽略，不报错（避免探测他人记录 id）。
-    if payload.brew_record_id:
-        ctx_brew = await brew_record_repository.get(session, user_id=user.id, record_id=payload.brew_record_id)
-        if ctx_brew is not None:
-            coffea_session_repository.apply_state_updates(
-                cs,
-                {
-                    "active_brew_id": ctx_brew.id,
-                    "active_recipe_id": ctx_brew.id,
-                    "active_bean_id": ctx_brew.bean_card_id,
-                },
-            )
-
     # 水合该用户自己的上下文：一次查询，既喂调度器（让路由更准）又选出 active 实体（喂冲煮教练）。
     # 隐私：只发该用户本人的消息 / 会话状态 / 豆·记录·器具，绝不带其他用户数据。
-    state = cs.state or {}
     beans, _ = await bean_repository.list(session, user_id=user.id)
     brews, _ = await brew_record_repository.list(session, user_id=user.id, page=1, page_size=5)
     equipment = await equipment_repository.list_for_user(session, user.id)
+
+    # @ 引用：用户在输入框里明确指定要讨论的豆卡 / 冲煮记录 / 器具。校验归属后
+    # 全量注入教练上下文，并把各类型最后一个设为会话 active 实体（后续轮次持续生效）。
+    # 归属不符直接忽略、不报错（避免探测他人记录 id）。brew_record_id 是旧的单条形式，归一进来。
+    refs_in = list(payload.references)
+    if payload.brew_record_id:
+        refs_in.insert(0, CoffeaReference(type="brew", id=payload.brew_record_id))
+    referenced: list[dict] = []
+    ref_state: dict[str, str] = {}
+    for ref in refs_in[:6]:
+        if ref.type == "bean":
+            ref_bean = next((b for b in beans if b.bean_id == ref.id), None)
+            if ref_bean is not None:
+                referenced.append({"type": "bean", "label": ref_bean.name, "data": ref_bean.model_dump(mode="json")})
+                ref_state["active_bean_id"] = ref_bean.bean_id
+        elif ref.type == "brew":
+            ref_brew = await brew_record_repository.get(session, user_id=user.id, record_id=ref.id)
+            if ref_brew is not None:
+                label = f"{ref_brew.created_at.strftime('%m/%d')} {ref_brew.bean_name or '未命名记录'}"
+                referenced.append({"type": "brew", "label": label, "data": ref_brew.model_dump(mode="json")})
+                ref_state["active_brew_id"] = ref_brew.id
+                ref_state["active_recipe_id"] = ref_brew.id
+                # 明确的 bean 引用优先；没有时用该记录挂的豆卡
+                if "active_bean_id" not in ref_state and ref_brew.bean_card_id:
+                    ref_state["active_bean_id"] = ref_brew.bean_card_id
+        elif ref.type == "gear":
+            ref_gear = next((e for e in equipment if e.id == ref.id), None)
+            if ref_gear is not None:
+                referenced.append({"type": "gear", "label": ref_gear.name, "data": _equipment_dict(ref_gear)})
+                ref_state["active_equipment_id"] = ref_gear.id
+    if ref_state:
+        coffea_session_repository.apply_state_updates(cs, ref_state)
+
+    state = cs.state or {}
 
     active_bean = next((b for b in beans if b.bean_id == state.get("active_bean_id")), None)
     active_recipe_id = state.get("active_recipe_id") or state.get("active_brew_id")
@@ -456,6 +475,8 @@ async def post_message(
         # 全部豆卡 / 近期冲煮记录 / 器具的紧凑清单：供冲煮教练回溯对话后对照识别用户提到的实体，
         # 避免把代词/名字默认套到 active 豆上（bong bong 被认成另一支的根因）。
         "inventory": _entity_inventory(beans, brews, equipment, message=payload.message, active_bean=active_bean),
+        # 用户本轮 @ 引用的记录全量（优先级最高，喂教练的「明确引用」区块）。
+        "references": referenced or None,
     }
 
     # 记忆注入层：把最近对话（L1）+ 用户画像（L3）汇总成可注入形态，一次构造、分发给调度器与各能力。
@@ -612,7 +633,12 @@ async def post_message(
     # image_urls 已在上面（trace 用）上传过，这里直接复用。
     dropped: list[dict] = []
     dropped += coffea_session_repository.append_turn(
-        cs, "user", payload.message, at=now_ms, images=image_urls or None
+        cs,
+        "user",
+        payload.message,
+        at=now_ms,
+        images=image_urls or None,
+        refs=[{"type": r["type"], "label": r["label"]} for r in referenced] or None,
     )
     if reply or results:
         dropped += coffea_session_repository.append_turn(
@@ -689,6 +715,7 @@ async def get_session_history(
                 results=m.get("results") or [],
                 at=m.get("at"),
                 images=m.get("images") or [],
+                refs=m.get("refs") or [],
             )
         )
     return CoffeaSessionHistory(
