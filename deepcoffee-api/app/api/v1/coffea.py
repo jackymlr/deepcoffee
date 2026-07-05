@@ -439,11 +439,13 @@ async def post_message(
     referenced: list[dict] = []
     ref_state: dict[str, str] = {}
     seen_refs: set[tuple[str, str]] = set()
-    # active 豆卡的取值优先级：明确的 bean 引用（不论顺序）> 冲煮引用挂的豆卡；
-    # 同类型内取最后一条，与 active_brew_id 的 last-win 语义一致。
+    # active 豆卡的取值优先级：明确的 bean 引用（不论顺序）> 冲煮引用挂的豆卡
+    # （取最后一个关联了豆卡的冲煮引用——最后一条没挂豆卡时回退到前面已知的，不丢信息）。
     bean_from_bean_ref: str | None = None
     bean_from_brew_ref: str | None = None
-    for ref in refs_in:
+    # 迭代总数也要硬限（schema 的 max_length 是第一道闸）：break 只数成功解析的，
+    # 若只按它，塞满无效 id 的列表会被整个跑完、每条 brew 一次 DB 查询。
+    for ref in refs_in[: _MAX_REFERENCES * 2]:
         if len(referenced) >= _MAX_REFERENCES:
             break
         key = (ref.type, ref.id)
@@ -507,14 +509,15 @@ async def post_message(
     duplicate_saved_prompts = _recent_saved_card_prompts(cs.recent_messages, payload.message)
     duplicate_prompt_types = {r.type for r in duplicate_saved_prompts}
 
-    # 调度器输入附上引用名单：让路由知道用户 @ 了什么（尤其只发引用不打字时，
-    # 原文只是无信息量的占位符）。仅用于路由判断，落历史仍是 payload.message 原文。
-    dispatch_message = payload.message
-    if referenced:
-        ref_names = "、".join(str(r["label"]) for r in referenced)
-        dispatch_message = f"{payload.message}\n[本轮用户 @ 引用了：{ref_names}]"
+    # 调度器附上引用名单：让模型路由知道用户 @ 了什么（尤其只发引用不打字时，
+    # 原文只是无信息量的占位符）。作为独立参数传入——本地兜底路由只吃 message
+    # 原文，避免引用 label 里的「记录」「V60」等词污染关键词匹配。
+    references_note = (
+        f"[本轮用户 @ 引用了：{'、'.join(str(r['label']) for r in referenced)}]" if referenced else None
+    )
     plan = await coffea_dispatch.dispatch(
-        message=dispatch_message,
+        message=payload.message,
+        references_note=references_note,
         attachments=attachments,
         session_state=cs.state,
         recent_beans=[b.model_dump(mode="json") for b in beans[:5]],

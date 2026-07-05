@@ -731,3 +731,18 @@ def test_references_dedupe_and_multi_brew_bean_last_win() -> None:
     # 通过 refs 只存 type+label 间接验证不了 data，这里直接调内部端点逻辑不便，
     # 改为验证响应仍正常（瘦身不破坏链路）；字段剔除由 _REF_BREW_EXCLUDE 常量保证。
     assert res2.json()["state"]["active_brew_id"] == rec_a
+
+
+def test_references_list_length_capped_at_schema() -> None:
+    # 防放大攻击面：请求层直接拒绝超长引用列表（循环内另有迭代硬限双保险）
+    client = TestClient(create_app())
+    headers = {"Authorization": "Bearer dev:coffea-refs-3:refs3@example.com"}
+    res = client.post(
+        "/v1/coffea/messages",
+        headers=headers,
+        json={
+            "message": "看看这些",
+            "references": [{"type": "brew", "id": f"fake_{i}"} for i in range(9)],
+        },
+    )
+    assert res.status_code == 422
