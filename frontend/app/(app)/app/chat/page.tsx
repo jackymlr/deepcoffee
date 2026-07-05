@@ -18,7 +18,7 @@ import {
 } from '@/lib/api/equipment'
 import { Combobox, type ComboOption } from '@/components/Combobox'
 import { BeanJar, DripperDrop, Kettle } from '@/components/CoffeeIcons'
-import { entityCatalogOptions, beanFieldSuggestions, type BeanFieldSuggestions } from '@/lib/beans'
+import { entityCatalogOptions, beanFieldSuggestions, findBeanByName, formatShortDate, type BeanFieldSuggestions } from '@/lib/beans'
 
 const EMPTY_BEAN_SUGGESTIONS: BeanFieldSuggestions = { processes: [], origins: [], varietals: [], roasters: [] }
 import { softValidate, type FieldKind } from '@/lib/validate'
@@ -295,8 +295,7 @@ function ChatBeanDraft({
     setError('')
     try {
       const rawInput = typeof output.raw_input === 'string' ? output.raw_input : undefined
-      const source = result.type === 'create_or_update_bean_card' ? 'text' : 'image'
-      const res = await confirmBean(sanitizeBeanDraft(draft), rawInput, getToken(), source)
+      const res = await confirmBean(sanitizeBeanDraft(draft), rawInput, getToken(), beanDraftSource(result.type))
       await onPatch({ saved_bean_id: res.bean_id }, '已保存到豆仓。')
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败，请稍后重试。')
@@ -313,6 +312,7 @@ function ChatBeanDraft({
       clarification={null}
       error={error}
       saving={saving || instantLock}
+      savingLabel={instantLock ? '⚡ Instant 保存中…' : undefined}
       suggestions={suggestions}
       onChange={setDraft}
       onConfirm={confirm}
@@ -470,7 +470,7 @@ function ChatBrewDraft({
       setBeanChoice(preferredId)
       return
     }
-    const match = parsedBeanName ? beans.find(b => b.name.trim() === parsedBeanName) : undefined
+    const match = parsedBeanName ? findBeanByName(beans, parsedBeanName) : undefined
     if (match) setBeanChoice(match.bean_id)
   }, [beans, resolvedBeanId, linkedBeanId, parsedBeanName])
 
@@ -554,7 +554,7 @@ function ChatBrewDraft({
 
   // 手输豆名且豆仓里没有同名豆 → 需现场补齐豆卡必填项后再建卡
   const customBeanName = beanChoice === CUSTOM ? beanCustom.trim() : ''
-  const customUnmatched = !!customBeanName && !(beans ?? []).some(b => b.name.trim() === customBeanName)
+  const customUnmatched = !!customBeanName && !findBeanByName(beans ?? [], customBeanName)
   // 新豆的三个必填项齐了才允许保存（豆仓里已有的豆或选了现有豆卡则无需）
   const newBeanReady = !customUnmatched || Boolean(newBean.roaster.trim() && newBean.origin.trim() && newBean.process.trim())
   // Instant 后台正在自动确认这张卡：禁用手动按钮，防止同一草稿被保存两次
@@ -578,7 +578,7 @@ function ChatBrewDraft({
       } else {
         const typedName = customBeanName || (typeof baseDraft.bean_name === 'string' ? baseDraft.bean_name.trim() : '')
         beanName = typedName || undefined
-        const match = typedName ? (beans ?? []).find(b => b.name.trim() === typedName) : undefined
+        const match = typedName ? findBeanByName(beans ?? [], typedName) : undefined
         if (match) {
           beanCardId = match.bean_id
         } else {
@@ -1027,6 +1027,17 @@ function RefTypeIcon({ type, size = 13 }: { type: ChatRef['type']; size?: number
   return <Kettle size={size} />
 }
 
+// 豆卡草稿的保存来源：手动确认与 Instant 自动确认共用同一映射——
+// 别再各写一遍三元（0.46.1 曾因两处各写而漂移出 source 记错的 bug）。
+// 向导开场引导 turn（客户端合成、不入服务端会话）：初次进入与 /clear 重置共用同一构造
+function wizardSeedTurns(isBean: boolean): ChatTurn[] {
+  return [{ role: 'assistant', text: isBean ? BEAN_WIZARD_GUIDE : BREW_WIZARD_GUIDE, at: Date.now() }]
+}
+
+function beanDraftSource(resultType: string): 'text' | 'image' {
+  return resultType === 'create_or_update_bean_card' ? 'text' : 'image'
+}
+
 // 微信式时间格式：今天 HH:mm；昨天；今年 M月D日；更早带年份
 function formatChatTime(ts: number): string {
   const d = new Date(ts)
@@ -1088,13 +1099,15 @@ function uidFromToken(token: string | null): string | null {
 
 function persistTurns(key: string, sessionId: string | null, turns: ChatTurn[]) {
   try {
+    // instant_confirming 是进行中的本地锁：落盘后若中断（关页/崩溃），缓存恢复时
+    // 无人解锁，卡片按钮会永久禁用。持久化前剥掉——绝大多数轮次没有锁，
+    // 先整体判一次，稳态下不为每条 turn/results 重建对象。
+    const hasLock = turns.some(t => t.results?.some(r => r.output?.instant_confirming))
     const slim = turns
       .filter(t => !t.pending && t.role !== 'system') // system = 本地指令反馈，瞬时性提示不持久
       .slice(-MAX_STORED_TURNS)
-      .map(({ images: _images, ...rest }) => ({
+      .map(({ images: _images, ...rest }) => (!hasLock ? rest : {
         ...rest,
-        // instant_confirming 是进行中的本地锁：落盘后若中断（关页/崩溃），缓存恢复时
-        // 无人解锁，卡片按钮会永久禁用。持久化前剥掉。
         results: rest.results?.map(r => {
           if (!r.output?.instant_confirming) return r
           const { instant_confirming: _lock, ...output } = r.output
@@ -1150,11 +1163,11 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
   const [refLoading, setRefLoading] = useState(false)
   const refLoadedRef = useRef(false)
 
-  // 用户显式操作过开关后，迟到的 localStorage 读取不得覆盖内存态（uid 解析慢的窗口里
-  // 用户开了 /instant，随后 key 就绪时应回写当前值而不是用旧盘值把它关掉）
-  const userSetInstantRef = useRef(false)
+  // 用户显式设置的值（null = 本会话未操作过）：迟到的 localStorage 读取不得覆盖它。
+  // 存显式值而非布尔标志——补写分支直接用 ref 里的值，不必读渲染闭包里可能过期的 instantMode。
+  const userSetInstantRef = useRef<boolean | null>(null)
   function setInstant(on: boolean) {
-    userSetInstantRef.current = true
+    userSetInstantRef.current = on
     setInstantMode(on)
     if (!instantKey) return
     try { localStorage.setItem(instantKey, on ? '1' : '0') } catch { /* 忽略 */ }
@@ -1170,7 +1183,7 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
         getRecords({ page_size: 50 }, token),
         listEquipment(),
       ])
-      const brewDate = (iso: string) => iso.slice(5, 10).replace('-', '/')
+      const brewDate = formatShortDate
       setRefData({
         bean: beansList.map(b => ({
           type: 'bean' as const,
@@ -1206,7 +1219,7 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
     getRecord(linkedBrewId, getToken())
       .then(r => {
         if (cancelled || !r) return
-        const date = r.created_at.slice(5, 10).replace('-', '/')
+        const date = formatShortDate(r.created_at)
         setChips(cur => (cur.some(c => c.id === r.id) || cur.length >= MAX_CHAT_REFS ? cur : [
           ...cur, { type: 'brew', id: r.id, label: `${date} ${r.bean_name ?? '未命名记录'}` },
         ]))
@@ -1256,14 +1269,22 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
   useEffect(() => {
     if (!instantKey) return
     try {
-      if (userSetInstantRef.current) {
-        // key 就绪前用户已显式设置：把内存态补写进盘，而不是用盘上的旧值覆盖它
-        localStorage.setItem(instantKey, instantMode ? '1' : '0')
-      } else {
-        setInstantMode(localStorage.getItem(instantKey) === '1')
+      if (userSetInstantRef.current !== null) {
+        // key 就绪前用户已显式设置：把显式值补写进盘，而不是用盘上的旧值覆盖它
+        localStorage.setItem(instantKey, userSetInstantRef.current ? '1' : '0')
+        return
       }
+      let stored = localStorage.getItem(instantKey)
+      if (stored === null) {
+        // 0.46.1 及以前用全局 key：迁移到按用户分 key，避免存量用户升级后开关静默关闭
+        stored = localStorage.getItem('dc_instant_mode')
+        if (stored !== null) {
+          localStorage.setItem(instantKey, stored)
+          localStorage.removeItem('dc_instant_mode')
+        }
+      }
+      setInstantMode(stored === '1')
     } catch { /* 隐私模式忽略 */ }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- instantMode 仅在补写分支读取，不作为触发条件
   }, [instantKey])
 
   // 挂载即拉服务端那条永久对话（不等 profile——与账户加载并行，砍掉一截串行等待）。
@@ -1276,7 +1297,7 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
     if (restoredRef.current) return
     if (isWizard) {
       restoredRef.current = true
-      setMessages([{ role: 'assistant', text: isBean ? BEAN_WIZARD_GUIDE : BREW_WIZARD_GUIDE, at: Date.now() }])
+      setMessages(wizardSeedTurns(isBean))
       getCoffeaSession(getToken())
         .then(server => { if (server) setSessionId(server.session_id) })
         .catch(() => {})
@@ -1448,13 +1469,12 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
     if (v.endsWith('@')) {
       nextMenu = 'ref'; nextFromIcon = false
       void loadRefData()
-    } else if (nextMenu === 'ref') {
-      if (nextFromIcon) {
-        // 按钮打开的菜单没有过滤锚点：用户一开始打字就让位，别拦着 Enter 发送
-        nextMenu = null
-      } else if (atIdx < 0 || v.slice(atIdx + 1).includes(' ')) {
-        nextMenu = null
-      }
+    } else if (nextMenu === 'ref' && (
+      // 按钮打开的菜单没有过滤锚点：用户一开始打字就让位，别拦着 Enter 发送；
+      // 打字态则在 @ 被删掉或 query 出现空格时关闭
+      nextFromIcon || atIdx < 0 || v.slice(atIdx + 1).includes(' ')
+    )) {
+      nextMenu = null
     }
     setInput(v)
     if (nextMenu !== menu) { setMenu(nextMenu); setHi(0) }
@@ -1462,10 +1482,11 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
   }
 
   function handleComposerKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    // 中文/日文输入法组合态的 Enter 是在确认候选词，不是发送/勾选（keyCode 229 兜底旧内核）。
-    // 只拦 Enter：Esc/方向键交给下面的菜单逻辑——部分浏览器取消候选词的 Esc 仍带
-    // isComposing，全拦会让菜单关不掉、导航失灵。
-    if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') return
+    // 中文/日文输入法组合态：Enter 在确认候选词、↑↓ 在选/翻候选、Esc 在取消候选、
+    // Tab 在部分输入法里提交候选——这些键都归输入法，页面不抢（否则菜单高亮/关闭
+    // 与候选窗双重响应）。其余键（如 Backspace 删拼音）不受影响。keyCode 229 兜底旧内核。
+    if ((e.nativeEvent.isComposing || e.keyCode === 229)
+      && ['Enter', 'Escape', 'ArrowUp', 'ArrowDown', 'Tab'].includes(e.key)) return
     if (menu) {
       const list = menu === 'slash' ? filteredCommands() : filteredRefs()
       const n = Math.max(list.length, 1)
@@ -1498,9 +1519,12 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
   }
 
   // ── / 指令 ──────────────────────────────
-  // 本地系统消息条（指令反馈；不发服务端、不写本地缓存）
+  // 本地系统消息条（指令反馈；不发服务端、不写本地缓存）。
+  // 反馈条自己占一格窗口：这里顺手把窗口扩一格，调用方不必再各自 +1 抵消
+  //（此前三处散落的魔法 +1 就是漏改一处即复发 off-by-one 的隐患）。
   function addSystem(text: string) {
     setMessages(cur => [...cur, { role: 'system', text, at: Date.now() }])
+    setVisibleCount(c => c + 1)
   }
 
   function pickCommand(c: (typeof CHAT_COMMANDS)[number]) {
@@ -1530,9 +1554,7 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
       // 已拍板语义：只清本机显示。服务端历史与 AI 记忆不动，刷新后可恢复。
       // 待发区（引用胶囊 / 图片）属于同一次「清空」的对象，一并清掉；
       // 向导模式的开场引导语是客户端合成的，清空后立即重 seed，别让它永久消失。
-      setMessages(isWizard
-        ? [{ role: 'assistant', text: isBean ? BEAN_WIZARD_GUIDE : BREW_WIZARD_GUIDE, at: Date.now() }]
-        : [])
+      setMessages(isWizard ? wizardSeedTurns(isBean) : [])
       setChips([])
       setPendingImages([])
       setVisibleCount(INITIAL_VISIBLE_MSGS)
@@ -1543,9 +1565,8 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
     if (name === '/showhistory') {
       setInput(''); setMenu(null); setHi(0)
       const total = messages.length
-      // 窗口大小 +1：addSystem 马上会追加一条系统反馈，抵消它避免挤掉最旧的一条
       if (!arg) {
-        setVisibleCount(total + 1)
+        setVisibleCount(total)
         addSystem(`已展开全部聊天记录（共 ${total} 条）`)
       } else if (/^\d{8}$/.test(arg)) {
         const y = Number(arg.slice(0, 4)), mo = Number(arg.slice(4, 6)), d = Number(arg.slice(6, 8))
@@ -1554,14 +1575,14 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
         const idx = messages.findIndex(m => m.at && m.at >= dayStart && m.at < dayEnd)
         const dateText = `${y}/${String(mo).padStart(2, '0')}/${String(d).padStart(2, '0')}`
         if (idx >= 0) {
-          setVisibleCount(total - idx + 1)
+          setVisibleCount(total - idx)
           addSystem(`已调取 ${dateText} 起的聊天记录，往上滚动查看`)
         } else {
           addSystem(`没有找到 ${dateText} 的聊天记录（云端保留最近 80 条）`)
         }
       } else if (/^\d+$/.test(arg)) {
         const n = Math.max(1, Math.min(Number(arg), total))
-        setVisibleCount(n + 1)
+        setVisibleCount(n)
         addSystem(`已显示最近 ${n} 条聊天记录`)
       } else {
         addSystem(`参数无法识别：${arg}（支持条数如 5，或日期如 20260628）`)
@@ -1659,53 +1680,68 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
   async function instantConfirmResults(turn: ChatTurn) {
     const results = turn.results ?? []
     const token = getToken()
-    let beansList: Bean[] | null = null
-    for (let j = 0; j < results.length; j++) {
-      const r = results[j]
-      if (r.type !== 'create_or_update_bean_card' && r.type !== 'read_bean_card_image' && r.type !== 'brew_record_parse') continue
-      // 从最新状态重读该卡片（期间用户可能已点忽略/保存）
+    // 候选：可自动确认类型且还是草稿态的卡片
+    const candidates = results
+      .map((r, j) => ({ r, j }))
+      .filter(({ r }) => {
+        const o = r.output ?? {}
+        return (r.type === 'create_or_update_bean_card' || r.type === 'read_bean_card_image' || r.type === 'brew_record_parse')
+          && o.draft && !o.saved_bean_id && !o.saved_record_id && !o.dismissed
+      })
+    if (candidates.length === 0) return
+    // 同帧批量预锁：在任何 await 之前把全部候选卡的手动按钮禁掉。
+    // 逐卡上锁会留出「前一张卡的网络等待期间，后面的卡还能手动点」的重复建档窗口。
+    setMessages(cur => {
+      const idx = locateTurnIndex(cur, turn.at, candidates[0].j, candidates[0].r)
+      if (idx < 0) return cur
+      return cur.map((m, i) => (i !== idx || !m.results) ? m : {
+        ...m,
+        results: m.results.map((r2, j2) => candidates.some(c => c.j === j2)
+          ? { ...r2, output: { ...(r2.output ?? {}), instant_confirming: true } }
+          : r2),
+      })
+    })
+    let beansList: Pick<Bean, 'bean_id' | 'name'>[] | null = null
+    for (const { r, j } of candidates) {
+      // 从最新状态重读该卡片（锁前一瞬用户可能已点忽略/保存）
       const liveIdx = locateTurnIndex(messagesLiveRef.current, turn.at, j, r)
       const live = (liveIdx >= 0 ? messagesLiveRef.current[liveIdx]?.results?.[j]?.output : null) ?? r.output ?? {}
       const draft = live.draft as Record<string, unknown> | undefined
-      if (!draft || live.saved_bean_id || live.saved_record_id || live.dismissed || live.instant_confirming) continue
-      // 先上锁再做任何 await：锁上晚了（等 getBeans 返回）的窗口里手动按钮还能点，
-      // 会撞出重复建档。不满足自动条件时解锁回退成普通草稿卡。
-      setInstantLock(turn.at, j, r, true)
+      let saved = false
       try {
+        if (!draft || live.saved_bean_id || live.saved_record_id || live.dismissed) continue
         if (!beansList) beansList = await getBeans({}, token)
         if (r.type === 'create_or_update_bean_card' || r.type === 'read_bean_card_image') {
           const name = typeof draft.name === 'string' ? draft.name.trim() : ''
-          if (name && beansList.some(b => b.name.trim() === name)) {
-            setInstantLock(turn.at, j, r, false) // 同名豆：保留草稿由用户决定
-            continue
-          }
+          if (name && findBeanByName(beansList, name)) continue // 同名豆：保留草稿由用户决定
           const created = await confirmBean(
             sanitizeBeanDraft(draft as BeanDraft),
             typeof live.raw_input === 'string' ? live.raw_input : undefined,
             token,
-            r.type === 'create_or_update_bean_card' ? 'text' : 'image',
+            beanDraftSource(r.type),
           )
           // 同轮后续卡片的同名检测 / 豆卡匹配要看得见这张新豆，更新本地快照
-          if (name) beansList.push({ bean_id: created.bean_id, name } as Bean)
-          await patchTurnResult(turn.at, j, r, { saved_bean_id: created.bean_id }, '⚡ Instant：已直接保存到豆仓。')
+          if (name) beansList.push({ bean_id: created.bean_id, name })
+          await patchTurnResult(turn.at, j, r, { saved_bean_id: created.bean_id, instant_confirming: undefined }, '⚡ Instant：已直接保存到豆仓。')
+          saved = true
         } else {
           const name = typeof draft.bean_name === 'string' ? draft.bean_name.trim() : ''
-          const match = name ? beansList.find(b => b.name.trim() === name) : undefined
-          if (!match) {
-            setInstantLock(turn.at, j, r, false) // 匹配不到豆卡：保留草稿卡人工补
-            continue
-          }
+          const match = name && beansList ? findBeanByName(beansList, name) : undefined
+          if (!match) continue // 匹配不到豆卡：保留草稿卡人工补
           const res = await confirmBrew(
             draft,
             typeof live.raw_input === 'string' ? live.raw_input : undefined,
             match.bean_id,
             token,
           )
-          await patchTurnResult(turn.at, j, r, { saved_record_id: res.brew_id, saved_recap: res.recap }, '⚡ Instant：已直接保存到冲煮记录。')
+          await patchTurnResult(turn.at, j, r, { saved_record_id: res.brew_id, saved_recap: res.recap, instant_confirming: undefined }, '⚡ Instant：已直接保存到冲煮记录。')
+          saved = true
         }
       } catch {
-        // 确认失败（缺必填等）：解锁并保留草稿卡让用户手动处理
-        setInstantLock(turn.at, j, r, false)
+        // 确认失败（缺必填等）：finally 统一解锁，保留草稿卡人工处理
+      } finally {
+        // 解锁集中在一处：任何提前 continue / 异常路径都不可能漏掉（曾散落三处靠人肉维持）
+        if (!saved) setInstantLock(turn.at, j, r, false)
       }
     }
   }
@@ -1799,12 +1835,12 @@ function CoffeaChat({ newMode, linkedBeanId, linkedBrewId }: { newMode: string |
         return next
       })
       // 请求真正失败（非 abort，服务端没收到）：把引用胶囊还给输入框，别让用户重选。
-      // 与等待期间新选的引用合并去重（不是二选一——只保留新选的会把失败的静默丢掉）。
-      // abort/超时不还——服务端可能已处理，引用已写入会话状态。
+      // 合并方向：用户此刻眼前正选着的（cur）优先保位，失败的 sentChips 补进剩余空位——
+      // 反过来会在封顶时把用户刚选的胶囊静默换成另一批。abort/超时不还（服务端可能已处理）。
       if (sentChips.length > 0) {
         setChips(cur => {
-          const merged = [...sentChips]
-          for (const c of cur) {
+          const merged = [...cur]
+          for (const c of sentChips) {
             if (!merged.some(m2 => m2.id === c.id) && merged.length < MAX_CHAT_REFS) merged.push(c)
           }
           return merged
@@ -2260,7 +2296,7 @@ function DraftCombo({
 
 function BeanDraftCard({
   draft, confidence, lowConfidenceFields, clarification, error, saving, suggestions, onChange, onConfirm, onRetry,
-  retryLabel = '重新描述',
+  retryLabel = '重新描述', savingLabel,
 }: {
   draft: BeanDraft | null
   confidence: number | null
@@ -2273,6 +2309,7 @@ function BeanDraftCard({
   onConfirm: () => void
   onRetry: () => void
   retryLabel?: string
+  savingLabel?: string
 }) {
   if (!draft) {
     return (
@@ -2415,9 +2452,10 @@ function BeanDraftCard({
           disabled={saving || !canSave}
           className="btn-primary text-sm py-2 flex-1 disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          {saving ? '保存中…' : '确认保存'}
+          {saving ? (savingLabel ?? '保存中…') : '确认保存'}
         </button>
-        <button onClick={onRetry} className="btn-secondary text-sm py-2">{retryLabel}</button>
+        {/* 保存进行中忽略也要禁用（视觉与行为一致，别只在 handler 里静默吞点击） */}
+        <button onClick={onRetry} disabled={saving} className="btn-secondary text-sm py-2 disabled:opacity-50 disabled:cursor-not-allowed">{retryLabel}</button>
       </div>
     </div>
   )

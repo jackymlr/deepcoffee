@@ -33,6 +33,12 @@ class CoffeaAttachment(BaseModel):
     note: str | None = None  # 用户对该附件的文字说明
 
 
+# @ 引用单轮上限的单一真相：请求校验（本文件 max_length）与处理循环（coffea.py）都从
+# 这里取值，避免多处数字漂移出静默截断。前端 MAX_CHAT_REFS 的 UI 上限收得更紧（6），
+# 8 的余量容纳旧客户端与 brew_record_id 兼容路径。
+MAX_REFERENCES = 8
+
+
 class CoffeaReference(BaseModel):
     """用户在输入框里 @ 引用的一条记录（豆卡 / 冲煮记录 / 器具）。"""
 
@@ -50,8 +56,8 @@ class CoffeaMessageRequest(BaseModel):
     )
     references: list[CoffeaReference] = Field(
         default_factory=list,
-        max_length=8,
-        description="本轮 @ 引用的记录（上限 8 条：有效上限 6 + 兼容余量）；校验归属后全量注入教练上下文并更新会话 active 实体",
+        max_length=MAX_REFERENCES,
+        description="本轮 @ 引用的记录；校验归属后全量注入教练上下文并更新会话 active 实体",
     )
     brew_record_id: str | None = Field(
         default=None,

@@ -30,6 +30,7 @@ from app.repositories.usage import ai_usage_repository
 from app.repositories.user_memories import user_memory_repository
 from app.schemas.bean import Bean, BeanDraft
 from app.schemas.coffea import (
+    MAX_REFERENCES,
     ActionResult,
     CoffeaMessageRequest,
     CoffeaMessageResponse,
@@ -108,10 +109,15 @@ _PATCH_OUTPUT_KEYS = frozenset(
 _INTERACTIVE_RESULT_TYPES = frozenset(
     {"read_bean_card_image", "create_or_update_bean_card", "brew_record_parse", "equipment_capture"}
 )
-# @ 引用单轮上限（前端 toggleChip 同步限制并提示；两端一致，超出不再静默丢弃）。
-_MAX_REFERENCES = 6
-# 引用的冲煮记录注入教练 prompt 前剔除的内部字段：对模型无用、徒增 token。
-_REF_BREW_EXCLUDE = {"user_id", "trace_id", "raw_input", "record_type", "is_user_visible", "source_type"}
+# 引用的冲煮记录注入教练 prompt 的字段白名单（配方/评价相关）。
+# 用白名单而非 exclude 黑名单：BrewRecord 未来新增的内部字段默认不会漏进模型输入。
+_REF_BREW_INCLUDE = {
+    "id", "bean_card_id", "bean_name", "origin", "roaster", "process", "varietal",
+    "brew_method", "device", "grinder", "grind_setting", "filter_media", "water",
+    "dose_g", "water_ml", "water_temp_c", "ratio", "ratio_value", "brew_time",
+    "brew_time_seconds", "brew_steps", "evaluation", "bean_rating", "brew_score",
+    "notes", "recap", "suggestions", "created_at",
+}
 _SAVE_HINTS = ("要存", "保存", "帮我存", "记录这次", "记录这杯", "帮我记录", "存这杯")
 _FORCE_NEW_HINTS = ("仍然新建", "还是新建", "再新建", "再保存", "存一份新的", "新建一条")
 
@@ -443,10 +449,11 @@ async def post_message(
     # （取最后一个关联了豆卡的冲煮引用——最后一条没挂豆卡时回退到前面已知的，不丢信息）。
     bean_from_bean_ref: str | None = None
     bean_from_brew_ref: str | None = None
-    # 迭代总数也要硬限（schema 的 max_length 是第一道闸）：break 只数成功解析的，
-    # 若只按它，塞满无效 id 的列表会被整个跑完、每条 brew 一次 DB 查询。
-    for ref in refs_in[: _MAX_REFERENCES * 2]:
-        if len(referenced) >= _MAX_REFERENCES:
+    # 迭代硬限是 schema max_length 的护栏：当前 refs_in ≤ MAX_REFERENCES+1（legacy 插首）
+    # 时它不生效；它存在的意义是未来有人放宽 schema 时，塞满无效 id 的列表也不会
+    # 被整个跑完（break 只数成功解析的，每条 brew 一次 DB 查询）。
+    for ref in refs_in[: MAX_REFERENCES * 2]:
+        if len(referenced) >= MAX_REFERENCES:
             break
         key = (ref.type, ref.id)
         if key in seen_refs:
@@ -464,8 +471,7 @@ async def post_message(
                 referenced.append({
                     "type": "brew",
                     "label": label,
-                    # 内部字段（user_id/trace_id/原始输入等）对模型没用还膨胀 token，剔除。
-                    "data": ref_brew.model_dump(mode="json", exclude=_REF_BREW_EXCLUDE),
+                    "data": ref_brew.model_dump(mode="json", include=_REF_BREW_INCLUDE),
                 })
                 ref_state["active_brew_id"] = ref_brew.id
                 ref_state["active_recipe_id"] = ref_brew.id
@@ -510,14 +516,11 @@ async def post_message(
     duplicate_prompt_types = {r.type for r in duplicate_saved_prompts}
 
     # 调度器附上引用名单：让模型路由知道用户 @ 了什么（尤其只发引用不打字时，
-    # 原文只是无信息量的占位符）。作为独立参数传入——本地兜底路由只吃 message
-    # 原文，避免引用 label 里的「记录」「V60」等词污染关键词匹配。
-    references_note = (
-        f"[本轮用户 @ 引用了：{'、'.join(str(r['label']) for r in referenced)}]" if referenced else None
-    )
+    # 原文只是无信息量的占位符）。传结构化 labels——注记模板、消毒与「只进模型、
+    # 隔离本地兜底」的策略统一归 dispatch 管。
     plan = await coffea_dispatch.dispatch(
         message=payload.message,
-        references_note=references_note,
+        reference_labels=[str(r["label"]) for r in referenced] or None,
         attachments=attachments,
         session_state=cs.state,
         recent_beans=[b.model_dump(mode="json") for b in beans[:5]],
