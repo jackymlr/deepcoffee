@@ -2,6 +2,18 @@ import type { Bean, BeanComponent, BeanRecommendedParams, BrewEvaluation } from 
 import type { ComboOption } from '@/components/Combobox'
 import type { BeanEntityCatalog, EntityCatalogItem } from '@/lib/api/beans'
 
+// 豆名精确匹配（去首尾空格）。聊天草稿卡、Instant 自动确认等多处共用——
+// 匹配规则（大小写/别名）以后要变，只改这一处。
+export function findBeanByName<T extends { name: string }>(beans: T[], name: string): T | undefined {
+  const target = name.trim()
+  return target ? beans.find(b => b.name.trim() === target) : undefined
+}
+
+// ISO 时间串 → MM/DD 短日期（引用胶囊/列表 meta 用；与后端 strftime('%m/%d') 同格式约定）
+export function formatShortDate(iso: string): string {
+  return iso.slice(5, 10).replace('-', '/')
+}
+
 export function formatBrewSeconds(seconds?: number): string | undefined {
   if (seconds === undefined || seconds === null) return undefined
   const mins = Math.floor(seconds / 60)
