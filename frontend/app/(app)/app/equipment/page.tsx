@@ -9,6 +9,7 @@ import {
   listEquipment,
   setDefaultEquipment,
   updateEquipment,
+  EQUIPMENT_CATEGORY_LABEL,
   type EquipmentCatalogItem,
   type EquipmentCategory,
   type EquipmentInput,
@@ -17,10 +18,10 @@ import {
 import { Combobox, type ComboOption } from '@/components/Combobox'
 
 const CATEGORY_META: Record<EquipmentCategory, { label: string; placeholder: string }> = {
-  brewer: { label: '冲煮器具', placeholder: '如：V60 01 / 法压壶 / 爱乐压' },
-  grinder: { label: '磨豆机', placeholder: '如：ZP6S / Comandante C40' },
-  filter_media: { label: '过滤介质', placeholder: '如：纸滤 / 金属滤网' },
-  water: { label: '用水', placeholder: '如：农夫山泉 / 自配水' },
+  brewer: { label: EQUIPMENT_CATEGORY_LABEL.brewer, placeholder: '如：V60 01 / 法压壶 / 爱乐压' },
+  grinder: { label: EQUIPMENT_CATEGORY_LABEL.grinder, placeholder: '如：ZP6S / Comandante C40' },
+  filter_media: { label: EQUIPMENT_CATEGORY_LABEL.filter_media, placeholder: '如：纸滤 / 金属滤网' },
+  water: { label: EQUIPMENT_CATEGORY_LABEL.water, placeholder: '如：农夫山泉 / 自配水' },
 }
 
 const CATEGORIES = Object.keys(CATEGORY_META) as EquipmentCategory[]

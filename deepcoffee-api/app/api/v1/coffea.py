@@ -108,6 +108,10 @@ _PATCH_OUTPUT_KEYS = frozenset(
 _INTERACTIVE_RESULT_TYPES = frozenset(
     {"read_bean_card_image", "create_or_update_bean_card", "brew_record_parse", "equipment_capture"}
 )
+# @ 引用单轮上限（前端 toggleChip 同步限制并提示；两端一致，超出不再静默丢弃）。
+_MAX_REFERENCES = 6
+# 引用的冲煮记录注入教练 prompt 前剔除的内部字段：对模型无用、徒增 token。
+_REF_BREW_EXCLUDE = {"user_id", "trace_id", "raw_input", "record_type", "is_user_visible", "source_type"}
 _SAVE_HINTS = ("要存", "保存", "帮我存", "记录这次", "记录这杯", "帮我记录", "存这杯")
 _FORCE_NEW_HINTS = ("仍然新建", "还是新建", "再新建", "再保存", "存一份新的", "新建一条")
 
@@ -427,34 +431,52 @@ async def post_message(
     equipment = await equipment_repository.list_for_user(session, user.id)
 
     # @ 引用：用户在输入框里明确指定要讨论的豆卡 / 冲煮记录 / 器具。校验归属后
-    # 全量注入教练上下文，并把各类型最后一个设为会话 active 实体（后续轮次持续生效）。
+    # 全量注入教练上下文，并更新会话 active 实体（后续轮次持续生效）。
     # 归属不符直接忽略、不报错（避免探测他人记录 id）。brew_record_id 是旧的单条形式，归一进来。
     refs_in = list(payload.references)
     if payload.brew_record_id:
         refs_in.insert(0, CoffeaReference(type="brew", id=payload.brew_record_id))
     referenced: list[dict] = []
     ref_state: dict[str, str] = {}
-    for ref in refs_in[:6]:
+    seen_refs: set[tuple[str, str]] = set()
+    # active 豆卡的取值优先级：明确的 bean 引用（不论顺序）> 冲煮引用挂的豆卡；
+    # 同类型内取最后一条，与 active_brew_id 的 last-win 语义一致。
+    bean_from_bean_ref: str | None = None
+    bean_from_brew_ref: str | None = None
+    for ref in refs_in:
+        if len(referenced) >= _MAX_REFERENCES:
+            break
+        key = (ref.type, ref.id)
+        if key in seen_refs:
+            continue
+        seen_refs.add(key)
         if ref.type == "bean":
             ref_bean = next((b for b in beans if b.bean_id == ref.id), None)
             if ref_bean is not None:
                 referenced.append({"type": "bean", "label": ref_bean.name, "data": ref_bean.model_dump(mode="json")})
-                ref_state["active_bean_id"] = ref_bean.bean_id
+                bean_from_bean_ref = ref_bean.bean_id
         elif ref.type == "brew":
             ref_brew = await brew_record_repository.get(session, user_id=user.id, record_id=ref.id)
             if ref_brew is not None:
                 label = f"{ref_brew.created_at.strftime('%m/%d')} {ref_brew.bean_name or '未命名记录'}"
-                referenced.append({"type": "brew", "label": label, "data": ref_brew.model_dump(mode="json")})
+                referenced.append({
+                    "type": "brew",
+                    "label": label,
+                    # 内部字段（user_id/trace_id/原始输入等）对模型没用还膨胀 token，剔除。
+                    "data": ref_brew.model_dump(mode="json", exclude=_REF_BREW_EXCLUDE),
+                })
                 ref_state["active_brew_id"] = ref_brew.id
                 ref_state["active_recipe_id"] = ref_brew.id
-                # 明确的 bean 引用优先；没有时用该记录挂的豆卡
-                if "active_bean_id" not in ref_state and ref_brew.bean_card_id:
-                    ref_state["active_bean_id"] = ref_brew.bean_card_id
+                if ref_brew.bean_card_id:
+                    bean_from_brew_ref = ref_brew.bean_card_id
         elif ref.type == "gear":
             ref_gear = next((e for e in equipment if e.id == ref.id), None)
             if ref_gear is not None:
                 referenced.append({"type": "gear", "label": ref_gear.name, "data": _equipment_dict(ref_gear)})
                 ref_state["active_equipment_id"] = ref_gear.id
+    active_bean_ref = bean_from_bean_ref or bean_from_brew_ref
+    if active_bean_ref:
+        ref_state["active_bean_id"] = active_bean_ref
     if ref_state:
         coffea_session_repository.apply_state_updates(cs, ref_state)
 
@@ -485,8 +507,14 @@ async def post_message(
     duplicate_saved_prompts = _recent_saved_card_prompts(cs.recent_messages, payload.message)
     duplicate_prompt_types = {r.type for r in duplicate_saved_prompts}
 
+    # 调度器输入附上引用名单：让路由知道用户 @ 了什么（尤其只发引用不打字时，
+    # 原文只是无信息量的占位符）。仅用于路由判断，落历史仍是 payload.message 原文。
+    dispatch_message = payload.message
+    if referenced:
+        ref_names = "、".join(str(r["label"]) for r in referenced)
+        dispatch_message = f"{payload.message}\n[本轮用户 @ 引用了：{ref_names}]"
     plan = await coffea_dispatch.dispatch(
-        message=payload.message,
+        message=dispatch_message,
         attachments=attachments,
         session_state=cs.state,
         recent_beans=[b.model_dump(mode="json") for b in beans[:5]],
