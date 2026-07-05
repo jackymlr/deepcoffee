@@ -50,7 +50,8 @@ class CoffeaMessageRequest(BaseModel):
     )
     references: list[CoffeaReference] = Field(
         default_factory=list,
-        description="本轮 @ 引用的记录；校验归属后全量注入教练上下文并更新会话 active 实体",
+        max_length=8,
+        description="本轮 @ 引用的记录（上限 8 条：有效上限 6 + 兼容余量）；校验归属后全量注入教练上下文并更新会话 active 实体",
     )
     brew_record_id: str | None = Field(
         default=None,
