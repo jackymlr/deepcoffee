@@ -22,7 +22,7 @@ from app.models.tables import UserEquipmentItem
 from app.repositories.beans import bean_repository
 from app.repositories.brews import brew_record_repository
 from app.repositories.coffea_sessions import coffea_session_repository
-from app.repositories.entities import disambig_key
+from app.repositories.entities import disambig_key, normalize_name
 from app.repositories.equipment import equipment_repository
 from app.repositories.knowledge_grants import knowledge_grant_repository
 from app.repositories.profiles import profile_repository
@@ -30,9 +30,11 @@ from app.repositories.usage import ai_usage_repository
 from app.repositories.user_memories import user_memory_repository
 from app.schemas.bean import Bean, BeanDraft
 from app.schemas.coffea import (
+    MAX_REFERENCES,
     ActionResult,
     CoffeaMessageRequest,
     CoffeaMessageResponse,
+    CoffeaReference,
     CoffeaResultPatchRequest,
     CoffeaResultPatchResponse,
     CoffeaSessionHistory,
@@ -107,6 +109,15 @@ _PATCH_OUTPUT_KEYS = frozenset(
 _INTERACTIVE_RESULT_TYPES = frozenset(
     {"read_bean_card_image", "create_or_update_bean_card", "brew_record_parse", "equipment_capture"}
 )
+# 引用的冲煮记录注入教练 prompt 的字段白名单（配方/评价相关）。
+# 用白名单而非 exclude 黑名单：BrewRecord 未来新增的内部字段默认不会漏进模型输入。
+_REF_BREW_INCLUDE = {
+    "id", "bean_card_id", "bean_name", "origin", "roaster", "process", "varietal",
+    "brew_method", "device", "grinder", "grind_setting", "filter_media", "water",
+    "dose_g", "water_ml", "water_temp_c", "ratio", "ratio_value", "brew_time",
+    "brew_time_seconds", "brew_steps", "evaluation", "bean_rating", "brew_score",
+    "notes", "recap", "suggestions", "created_at",
+}
 _SAVE_HINTS = ("要存", "保存", "帮我存", "记录这次", "记录这杯", "帮我记录", "存这杯")
 _FORCE_NEW_HINTS = ("仍然新建", "还是新建", "再新建", "再保存", "存一份新的", "新建一条")
 
@@ -372,7 +383,16 @@ async def _autosave_bean_card(
                 "请在下面的草稿卡里确认后再保存。"
             )
             continue
-        if any(b.name.strip() == name for b in existing_beans):
+        # 同名判定口径与 /beans/confirm 的拦截一致（normalize 归一名 + 烘焙商 disambig 宽松比较），
+        # 不同烘焙商的同名豆不算重复。
+        name_key = normalize_name(name)
+        draft_roaster = disambig_key(draft.roaster_name or "")
+        duplicate = any(
+            normalize_name(b.name or "") == name_key
+            and not (draft_roaster and disambig_key(b.roaster or "") and disambig_key(b.roaster or "") != draft_roaster)
+            for b in existing_beans
+        )
+        if duplicate:
             output["auto_save_eligible"] = False
             result.message = (
                 f"我从图片里识别到：{summary}。你的豆仓里已有同名豆子，"
@@ -421,10 +441,63 @@ async def post_message(
 
     # 水合该用户自己的上下文：一次查询，既喂调度器（让路由更准）又选出 active 实体（喂冲煮教练）。
     # 隐私：只发该用户本人的消息 / 会话状态 / 豆·记录·器具，绝不带其他用户数据。
-    state = cs.state or {}
     beans, _ = await bean_repository.list(session, user_id=user.id)
     brews, _ = await brew_record_repository.list(session, user_id=user.id, page=1, page_size=5)
     equipment = await equipment_repository.list_for_user(session, user.id)
+
+    # @ 引用：用户在输入框里明确指定要讨论的豆卡 / 冲煮记录 / 器具。校验归属后
+    # 全量注入教练上下文，并更新会话 active 实体（后续轮次持续生效）。
+    # 归属不符直接忽略、不报错（避免探测他人记录 id）。brew_record_id 是旧的单条形式，归一进来。
+    refs_in = list(payload.references)
+    if payload.brew_record_id:
+        refs_in.insert(0, CoffeaReference(type="brew", id=payload.brew_record_id))
+    referenced: list[dict] = []
+    ref_state: dict[str, str] = {}
+    seen_refs: set[tuple[str, str]] = set()
+    # active 豆卡的取值优先级：明确的 bean 引用（不论顺序）> 冲煮引用挂的豆卡
+    # （取最后一个关联了豆卡的冲煮引用——最后一条没挂豆卡时回退到前面已知的，不丢信息）。
+    bean_from_bean_ref: str | None = None
+    bean_from_brew_ref: str | None = None
+    # 迭代硬限是 schema max_length 的护栏：当前 refs_in ≤ MAX_REFERENCES+1（legacy 插首）
+    # 时它不生效；它存在的意义是未来有人放宽 schema 时，塞满无效 id 的列表也不会
+    # 被整个跑完（break 只数成功解析的，每条 brew 一次 DB 查询）。
+    for ref in refs_in[: MAX_REFERENCES * 2]:
+        if len(referenced) >= MAX_REFERENCES:
+            break
+        key = (ref.type, ref.id)
+        if key in seen_refs:
+            continue
+        seen_refs.add(key)
+        if ref.type == "bean":
+            ref_bean = next((b for b in beans if b.bean_id == ref.id), None)
+            if ref_bean is not None:
+                referenced.append({"type": "bean", "label": ref_bean.name, "data": ref_bean.model_dump(mode="json")})
+                bean_from_bean_ref = ref_bean.bean_id
+        elif ref.type == "brew":
+            ref_brew = await brew_record_repository.get(session, user_id=user.id, record_id=ref.id)
+            if ref_brew is not None:
+                label = f"{ref_brew.created_at.strftime('%m/%d')} {ref_brew.bean_name or '未命名记录'}"
+                referenced.append({
+                    "type": "brew",
+                    "label": label,
+                    "data": ref_brew.model_dump(mode="json", include=_REF_BREW_INCLUDE),
+                })
+                ref_state["active_brew_id"] = ref_brew.id
+                ref_state["active_recipe_id"] = ref_brew.id
+                if ref_brew.bean_card_id:
+                    bean_from_brew_ref = ref_brew.bean_card_id
+        elif ref.type == "gear":
+            ref_gear = next((e for e in equipment if e.id == ref.id), None)
+            if ref_gear is not None:
+                referenced.append({"type": "gear", "label": ref_gear.name, "data": _equipment_dict(ref_gear)})
+                ref_state["active_equipment_id"] = ref_gear.id
+    active_bean_ref = bean_from_bean_ref or bean_from_brew_ref
+    if active_bean_ref:
+        ref_state["active_bean_id"] = active_bean_ref
+    if ref_state:
+        coffea_session_repository.apply_state_updates(cs, ref_state)
+
+    state = cs.state or {}
 
     active_bean = next((b for b in beans if b.bean_id == state.get("active_bean_id")), None)
     active_recipe_id = state.get("active_recipe_id") or state.get("active_brew_id")
@@ -441,6 +514,8 @@ async def post_message(
         # 全部豆卡 / 近期冲煮记录 / 器具的紧凑清单：供冲煮教练回溯对话后对照识别用户提到的实体，
         # 避免把代词/名字默认套到 active 豆上（bong bong 被认成另一支的根因）。
         "inventory": _entity_inventory(beans, brews, equipment, message=payload.message, active_bean=active_bean),
+        # 用户本轮 @ 引用的记录全量（优先级最高，喂教练的「明确引用」区块）。
+        "references": referenced or None,
     }
 
     # 记忆注入层：把最近对话（L1）+ 用户画像（L3）汇总成可注入形态，一次构造、分发给调度器与各能力。
@@ -449,8 +524,12 @@ async def post_message(
     duplicate_saved_prompts = _recent_saved_card_prompts(cs.recent_messages, payload.message)
     duplicate_prompt_types = {r.type for r in duplicate_saved_prompts}
 
+    # 调度器附上引用名单：让模型路由知道用户 @ 了什么（尤其只发引用不打字时，
+    # 原文只是无信息量的占位符）。传结构化 labels——注记模板、消毒与「只进模型、
+    # 隔离本地兜底」的策略统一归 dispatch 管。
     plan = await coffea_dispatch.dispatch(
         message=payload.message,
+        reference_labels=[str(r["label"]) for r in referenced] or None,
         attachments=attachments,
         session_state=cs.state,
         recent_beans=[b.model_dump(mode="json") for b in beans[:5]],
@@ -597,7 +676,12 @@ async def post_message(
     # image_urls 已在上面（trace 用）上传过，这里直接复用。
     dropped: list[dict] = []
     dropped += coffea_session_repository.append_turn(
-        cs, "user", payload.message, at=now_ms, images=image_urls or None
+        cs,
+        "user",
+        payload.message,
+        at=now_ms,
+        images=image_urls or None,
+        refs=[{"type": r["type"], "label": r["label"]} for r in referenced] or None,
     )
     if reply or results:
         dropped += coffea_session_repository.append_turn(
@@ -674,6 +758,7 @@ async def get_session_history(
                 results=m.get("results") or [],
                 at=m.get("at"),
                 images=m.get("images") or [],
+                refs=m.get("refs") or [],
             )
         )
     return CoffeaSessionHistory(

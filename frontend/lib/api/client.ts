@@ -16,6 +16,8 @@ export class ApiError extends Error {
     public readonly status: number,
     public readonly code: string,
     message: string,
+    // 后端 AppError 的 details（如同名拦截带回的 existing_bean_id），供调用方分支处理
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -42,6 +44,16 @@ function isRetryableMethod(method?: string): boolean {
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+// 后端跑在 Cloud Run（无常驻实例），闲置后首个请求要等冷启动（约 7–8s）。
+// 公开页（落地/登录）一打开就静默 ping /health 唤醒后端，等用户真正进系统时已就绪。
+// 纯尽力而为：失败/超时都无所谓，绝不打扰页面本身。
+let warmed = false
+export function warmBackend(): void {
+  if (!isApiEnabled || warmed || typeof window === 'undefined') return
+  warmed = true
+  fetch(`${API_BASE}/v1/health`, { method: 'GET' }).catch(() => {})
+}
 
 export async function apiFetch<T>(
   path: string,
@@ -85,8 +97,15 @@ export async function apiFetch<T>(
       })
       if (!res.ok) {
         const body = await res.json().catch(() => ({}))
-        const detail = (body.error ?? body.detail ?? body) as Record<string, string>
-        throw new ApiError(res.status, detail.code ?? 'api_error', detail.message ?? `HTTP ${res.status}`)
+        const detail = (body.error ?? body.detail ?? body) as Record<string, unknown>
+        throw new ApiError(
+          res.status,
+          typeof detail.code === 'string' ? detail.code : 'api_error',
+          typeof detail.message === 'string' ? detail.message : `HTTP ${res.status}`,
+          typeof detail.details === 'object' && detail.details !== null
+            ? detail.details as Record<string, unknown>
+            : undefined,
+        )
       }
       return (await res.json()) as T
     } catch (err) {

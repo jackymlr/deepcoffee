@@ -3,6 +3,14 @@ import { apiFetch } from './client'
 
 export type EquipmentCategory = 'brewer' | 'grinder' | 'filter_media' | 'water'
 
+// 器具类别的中文名（单源：器具页表单与聊天 @ 引用菜单共用，别再各自维护一份）
+export const EQUIPMENT_CATEGORY_LABEL: Record<EquipmentCategory, string> = {
+  brewer: '冲煮器具',
+  grinder: '磨豆机',
+  filter_media: '过滤介质',
+  water: '用水',
+}
+
 export interface EquipmentProfile {
   id: string
   category: EquipmentCategory

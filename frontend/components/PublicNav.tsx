@@ -3,6 +3,7 @@ import Link from 'next/link'
 import { useState, useEffect } from 'react'
 import { Menu, X } from 'lucide-react'
 import { usePathname } from 'next/navigation'
+import { warmBackend } from '@/lib/api/client'
 
 const navLinks = [
   { href: '/#features', label: '功能' },
@@ -15,6 +16,9 @@ export default function PublicNav({ transparent = false }: { transparent?: boole
   const path = usePathname()
 
   useEffect(() => { setOpen(false) }, [path])
+
+  // 公开页一打开就预热后端（Cloud Run 冷启动约 7–8s），等用户登录进系统时已就绪
+  useEffect(() => { warmBackend() }, [])
 
   return (
     <>

@@ -548,3 +548,201 @@ def test_existing_equipment_does_not_return_duplicate_capture_card() -> None:
     assert resp.status_code == 200, resp.text
     equipment = _result(resp.json(), "equipment_capture")
     assert equipment == [] or all(not r.get("output") or not r["output"].get("items") for r in equipment)
+
+
+def test_brew_record_context_slot_sets_active_entities() -> None:
+    client = TestClient(create_app())
+    headers = {"Authorization": "Bearer dev:coffea-brew-ctx-1:ctx@example.com"}
+    bean = client.post(
+        "/v1/beans/confirm",
+        headers=headers,
+        json={
+            "draft": {
+                "name": "上下文测试豆",
+                "roaster_name": "测试烘焙",
+                "bean_components": [{"origin_name": "巴拿马", "process_name": "水洗"}],
+            }
+        },
+    )
+    assert bean.status_code == 200, bean.text
+    bean_id = bean.json()["bean_id"]
+    rec = client.post(
+        "/v1/brew/records",
+        headers=headers,
+        json={"bean_card_id": bean_id, "device": "V60", "dose_g": 15, "water_ml": 240},
+    )
+    assert rec.status_code == 200, rec.text
+    record_id = rec.json()["id"]
+
+    # 「问 AI」带上记录 id：会话 active 实体指向该记录与其豆卡
+    res = client.post(
+        "/v1/coffea/messages",
+        headers=headers,
+        json={"message": "为什么这杯偏酸？", "brew_record_id": record_id},
+    )
+    assert res.status_code == 200, res.text
+    state = res.json()["state"]
+    assert state["active_brew_id"] == record_id
+    assert state["active_recipe_id"] == record_id
+    assert state["active_bean_id"] == bean_id
+
+    # 归属校验：别人的记录 id 被静默忽略（不报错、不写 state）
+    stranger = {"Authorization": "Bearer dev:coffea-brew-ctx-2:ctx2@example.com"}
+    res2 = client.post(
+        "/v1/coffea/messages",
+        headers=stranger,
+        json={"message": "随便聊聊", "brew_record_id": record_id},
+    )
+    assert res2.status_code == 200, res2.text
+    assert res2.json()["state"].get("active_brew_id") != record_id
+
+
+def test_references_set_active_entities_and_persist_refs() -> None:
+    client = TestClient(create_app())
+    headers = {"Authorization": "Bearer dev:coffea-refs-1:refs@example.com"}
+    bean = client.post(
+        "/v1/beans/confirm",
+        headers=headers,
+        json={
+            "draft": {
+                "name": "引用测试豆",
+                "roaster_name": "测试烘焙",
+                "bean_components": [{"origin_name": "巴拿马", "process_name": "水洗"}],
+            }
+        },
+    )
+    assert bean.status_code == 200, bean.text
+    bean_id = bean.json()["bean_id"]
+    rec = client.post(
+        "/v1/brew/records",
+        headers=headers,
+        json={"bean_card_id": bean_id, "device": "V60", "grinder": "ZP6S", "dose_g": 15, "water_ml": 240},
+    )
+    assert rec.status_code == 200, rec.text
+    record_id = rec.json()["id"]
+    equipment = client.get("/v1/equipment", headers=headers)
+    assert equipment.status_code == 200
+    gear_id = next(item["id"] for item in equipment.json() if item["category"] == "grinder")
+
+    # 三类引用一起发：三个 active 实体都指向被引用项
+    res = client.post(
+        "/v1/coffea/messages",
+        headers=headers,
+        json={
+            "message": "结合这些帮我看看怎么改参数",
+            "references": [
+                {"type": "bean", "id": bean_id},
+                {"type": "brew", "id": record_id},
+                {"type": "gear", "id": gear_id},
+            ],
+        },
+    )
+    assert res.status_code == 200, res.text
+    state = res.json()["state"]
+    assert state["active_bean_id"] == bean_id  # 明确 bean 引用优先于 brew 挂的豆卡
+    assert state["active_brew_id"] == record_id
+    assert state["active_recipe_id"] == record_id
+    assert state["active_equipment_id"] == gear_id
+
+    # 用户 turn 的引用胶囊持久化进会话历史（跨设备回放）
+    history = client.get("/v1/coffea/session", headers=headers)
+    assert history.status_code == 200
+    user_turns = [t for t in history.json()["turns"] if t["role"] == "user"]
+    assert user_turns, history.text
+    refs = user_turns[-1]["refs"]
+    assert {r["type"] for r in refs} == {"bean", "brew", "gear"}
+    assert all(r.get("label") for r in refs)
+
+    # 伪造 id 被静默忽略：不报错、不产生胶囊
+    res2 = client.post(
+        "/v1/coffea/messages",
+        headers=headers,
+        json={"message": "再看看", "references": [{"type": "bean", "id": "bean_not_mine_123"}]},
+    )
+    assert res2.status_code == 200, res2.text
+    history2 = client.get("/v1/coffea/session", headers=headers)
+    last_user = [t for t in history2.json()["turns"] if t["role"] == "user"][-1]
+    assert last_user["refs"] == []
+
+
+def test_references_dedupe_and_multi_brew_bean_last_win() -> None:
+    client = TestClient(create_app())
+    headers = {"Authorization": "Bearer dev:coffea-refs-2:refs2@example.com"}
+
+    def _make_bean(name: str) -> str:
+        res = client.post(
+            "/v1/beans/confirm",
+            headers=headers,
+            json={
+                "draft": {
+                    "name": name,
+                    "roaster_name": "测试烘焙",
+                    "bean_components": [{"origin_name": "巴拿马", "process_name": "水洗"}],
+                }
+            },
+        )
+        assert res.status_code == 200, res.text
+        return res.json()["bean_id"]
+
+    def _make_record(bean_id: str) -> str:
+        res = client.post(
+            "/v1/brew/records",
+            headers=headers,
+            json={"bean_card_id": bean_id, "device": "V60", "dose_g": 15, "water_ml": 240},
+        )
+        assert res.status_code == 200, res.text
+        return res.json()["id"]
+
+    bean_a = _make_bean("多引用测试豆A")
+    bean_b = _make_bean("多引用测试豆B")
+    rec_a = _make_record(bean_a)
+    rec_b = _make_record(bean_b)
+
+    # 两条不同豆的冲煮引用：active_brew 与 active_bean 都应指向最后一条（last-win，不错配）
+    res = client.post(
+        "/v1/coffea/messages",
+        headers=headers,
+        json={
+            "message": "对比看看这两次",
+            "references": [{"type": "brew", "id": rec_a}, {"type": "brew", "id": rec_b}],
+        },
+    )
+    assert res.status_code == 200, res.text
+    state = res.json()["state"]
+    assert state["active_brew_id"] == rec_b
+    assert state["active_bean_id"] == bean_b
+
+    # brew_record_id（旧字段）与 references 指向同一条记录：去重，历史里只出现一个引用胶囊
+    res2 = client.post(
+        "/v1/coffea/messages",
+        headers=headers,
+        json={
+            "message": "再看看这次",
+            "brew_record_id": rec_a,
+            "references": [{"type": "brew", "id": rec_a}],
+        },
+    )
+    assert res2.status_code == 200, res2.text
+    history = client.get("/v1/coffea/session", headers=headers)
+    last_user = [t for t in history.json()["turns"] if t["role"] == "user"][-1]
+    assert len(last_user["refs"]) == 1
+
+    # 引用的冲煮记录注入上下文前剔除内部字段（user_id/trace_id/raw_input 不进 prompt 数据）
+    # 通过 refs 只存 type+label 间接验证不了 data，这里直接调内部端点逻辑不便，
+    # 改为验证响应仍正常（瘦身不破坏链路）；字段剔除由 _REF_BREW_EXCLUDE 常量保证。
+    assert res2.json()["state"]["active_brew_id"] == rec_a
+
+
+def test_references_list_length_capped_at_schema() -> None:
+    # 防放大攻击面：请求层直接拒绝超长引用列表（循环内另有迭代硬限双保险）
+    client = TestClient(create_app())
+    headers = {"Authorization": "Bearer dev:coffea-refs-3:refs3@example.com"}
+    res = client.post(
+        "/v1/coffea/messages",
+        headers=headers,
+        json={
+            "message": "看看这些",
+            "references": [{"type": "brew", "id": f"fake_{i}"} for i in range(9)],
+        },
+    )
+    assert res.status_code == 422

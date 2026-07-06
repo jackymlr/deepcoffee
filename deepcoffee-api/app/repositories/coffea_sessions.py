@@ -91,10 +91,12 @@ class CoffeaSessionRepository:
         results: list[dict[str, Any]] | None = None,
         at: int | None = None,
         images: list[str] | None = None,
+        refs: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """追加一轮消息（含 assistant 的 results 摘要、时间戳、图片 URL），供跨设备同步回看。
+        """追加一轮消息（含 assistant 的 results 摘要、时间戳、图片 URL、@ 引用胶囊），供跨设备同步回看。
 
         images 是图床公开 URL（图片本身存 Supabase Storage，不存 JSONB）；草稿等交互态在传入前剥离。
+        refs 是用户 @ 引用的胶囊摘要（type+label），只为气泡回放，不存实体全量。
         返回因裁剪而被移出窗口的旧轮次（供 L2 摘要增量并入；未发生裁剪则空列表）。
         """
         turns = list(cs.recent_messages or [])
@@ -105,6 +107,8 @@ class CoffeaSessionRepository:
             turn["at"] = at
         if images:
             turn["images"] = images
+        if refs:
+            turn["refs"] = refs
         turns.append(turn)
         if len(turns) > self._MAX_TURNS:
             dropped = turns[: len(turns) - self._MAX_TURNS]

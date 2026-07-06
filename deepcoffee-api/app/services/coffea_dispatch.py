@@ -331,6 +331,10 @@ def _redirect_image_context_question(plan: DispatchPlan, message: str, attachmen
     })
 
 
+# 引用 label 是用户可控文本（豆名/器具名），拼进注记前剥掉会破坏注记格式的字符。
+_REF_LABEL_SANITIZE = str.maketrans({"[": "（", "]": "）", "\n": " ", "\r": " "})
+
+
 async def dispatch(
     *,
     message: str,
@@ -341,14 +345,23 @@ async def dispatch(
     equipment_profiles: Any = None,
     taste_preferences: Any = None,
     recent_dialog: Any = None,
+    reference_labels: list[str] | None = None,
     model: str,
     gateway: ModelGateway | None = None,
 ) -> DispatchPlan:
     """对外入口：先试模型，失败即本地兜底。返回的计划必带 source 标注；
-    因服务端模型 key 配额/欠费而降级时，本地计划带 degrade_reason="provider_quota"。"""
+    因服务端模型 key 配额/欠费而降级时，本地计划带 degrade_reason="provider_quota"。
+
+    reference_labels（本轮 @ 引用名单）只拼进模型输入：本地兜底是对整段文本做
+    关键词子串匹配，引用 label 里的「记录」「V60」等词会污染路由，必须隔离。
+    """
     failure_reasons: list[str] = []
+    model_message = message
+    if reference_labels:
+        names = "、".join(label.translate(_REF_LABEL_SANITIZE) for label in reference_labels)
+        model_message = f"{message}\n[本轮用户 @ 引用了：{names}]"
     plan = await dispatch_with_model(
-        message=message,
+        message=model_message,
         attachments=attachments,
         session_state=session_state,
         recent_beans=recent_beans,

@@ -388,3 +388,48 @@ def test_peer_brew_records_require_pro_and_return_anonymous_same_bean_records() 
     assert "raw_input" not in body[0]
     assert "notes" not in body[0]
     assert "trace_id" not in body[0]
+
+
+def test_generate_recap_for_manual_record_and_ownership() -> None:
+    client = TestClient(create_app())
+    headers = {"Authorization": "Bearer dev:recap-user-1:recap@example.com"}
+    bean_id = _confirm_test_bean(client, headers, name="复盘测试豆")
+
+    created = client.post(
+        "/v1/brew/records",
+        headers=headers,
+        json={
+            "bean_card_id": bean_id,
+            "device": "V60",
+            "dose_g": 15,
+            "water_ml": 240,
+            "water_temp_c": 92,
+            "brew_score": 4,
+            "brew_steps": [
+                {"time_seconds": 35, "action": "闷蒸", "water_ml": 30},
+                {"time_seconds": 60, "action": "中心绕圈注水", "water_ml": 210},
+            ],
+        },
+    )
+    assert created.status_code == 200, created.text
+    record = created.json()
+    assert record["recap"] is None  # 手动建的记录不自动复盘，由详情页按钮补
+
+    generated = client.post(f"/v1/brew/records/{record['id']}/recap", headers=headers)
+    assert generated.status_code == 200, generated.text
+    body = generated.json()
+    assert body["recap"]  # 无模型时回退本地模板，也必须有内容
+    assert isinstance(body["suggestions"], list) and body["suggestions"]
+
+    # 复盘持久化 + 计入 AI 用量
+    detail = client.get(f"/v1/brew/records/{record['id']}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["recap"] == body["recap"]
+    quota = client.get("/v1/me/quota", headers=headers)
+    assert quota.status_code == 200
+    assert quota.json()["ai_used"] == 1
+
+    # 他人不能给我的记录生成复盘
+    stranger = {"Authorization": "Bearer dev:recap-user-2:recap2@example.com"}
+    denied = client.post(f"/v1/brew/records/{record['id']}/recap", headers=stranger)
+    assert denied.status_code == 404

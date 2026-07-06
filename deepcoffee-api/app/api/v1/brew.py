@@ -22,6 +22,8 @@ from app.schemas.brew import (
     BrewConfirmRequest,
     BrewConfirmResponse,
     BrewDraft,
+    BrewEvaluation,
+    BrewEvaluationItem,
     BrewRecordCreateRequest,
     BrewDeleteResponse,
     BrewParseRequest,
@@ -78,6 +80,39 @@ def _draft_from_manual(bean: Bean, payload: BrewRecordCreateRequest) -> BrewDraf
     if draft.dose_g is not None and draft.water_ml is not None:
         return complete_brew_parameters(draft)
     return draft
+
+
+def _draft_from_record(record: BrewRecord) -> BrewDraft:
+    """把已保存的记录还原成复盘输入。总评优先取 brew_score（「本次冲煮」评分），
+    分项取 evaluation（AI 路径）或 bean_rating（手动路径存在豆卡评分里）。"""
+    evaluation = record.evaluation or record.bean_rating
+    if record.brew_score is not None:
+        base = evaluation or BrewEvaluation()
+        if base.overall is None or base.overall.score is None:
+            evaluation = base.model_copy(update={"overall": BrewEvaluationItem(score=record.brew_score)})
+    return BrewDraft(
+        bean_name=record.bean_name,
+        origin=record.origin,
+        roaster=record.roaster,
+        process=record.process,
+        varietal=record.varietal,
+        brew_method=record.brew_method,
+        device=record.device,
+        grinder=record.grinder,
+        grind_setting=record.grind_setting,
+        filter_media=record.filter_media,
+        water=record.water,
+        dose_g=record.dose_g,
+        water_ml=record.water_ml,
+        water_temp_c=record.water_temp_c,
+        ratio=record.ratio,
+        ratio_value=record.ratio_value,
+        brew_time=record.brew_time,
+        brew_time_seconds=record.brew_time_seconds,
+        brew_steps=record.brew_steps,
+        evaluation=evaluation,
+        notes=record.notes,
+    )
 
 
 @router.post("/parse", response_model=BrewParseResponse, dependencies=[Depends(require_ai_quota)])
@@ -281,6 +316,41 @@ async def list_peer_brew_records(
     if records is None:
         raise AppError(404, "bean_not_found", "Bean not found.")
     return records
+
+
+@router.post("/records/{record_id}/recap", response_model=BrewRecord, dependencies=[Depends(require_ai_quota)])
+async def generate_brew_recap(
+    record_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> BrewRecord:
+    """详情页「生成 / 重新生成 AI 复盘」：手动建的记录、老记录、编辑后的记录都能按当前数据重算。"""
+    record = await brew_record_repository.get(session, user_id=user.id, record_id=record_id)
+    if not record:
+        raise AppError(404, "brew_record_not_found", "Brew record not found.")
+    draft = _draft_from_record(record)
+    trace_id = f"brew_recap_{uuid4().hex[:12]}"
+    model_recap = await recap_with_model(draft, model=settings.model_default_model)
+    if model_recap is not None:
+        recap, suggestions = model_recap
+        source = "model"
+    else:
+        recap, suggestions = build_local_recap(draft)
+        source = "local"
+    await ai_usage_repository.record(session, user_id=user.id, action="brew_recap", trace_id=trace_id)
+    updated = await brew_record_repository.set_recap(
+        session, user_id=user.id, record_id=record_id, recap=recap, suggestions=suggestions
+    )
+    langfuse_tracer.trace(
+        "brew_recap",
+        trace_id=trace_id,
+        user_id=user.id,
+        input=draft.model_dump(exclude_none=True),
+        output={"recap": recap, "suggestions": suggestions},
+        metadata={"brew_id": record_id, "source": source, "regenerated": True},
+    )
+    return updated or record
 
 
 @router.get("/records/{record_id}", response_model=BrewRecord)
