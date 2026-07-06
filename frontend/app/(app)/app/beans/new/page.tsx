@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation'
 import { ArrowLeft, Loader2, MessageSquare } from 'lucide-react'
 import { BeanForm, emptyBeanFormValue, type BeanFormValue } from '@/components/BeanForm'
 import { confirmBean, getBeans, getBeanEntityCatalog, type BeanEntityCatalog } from '@/lib/api/beans'
+import { ApiError } from '@/lib/api/client'
 import { beanFieldSuggestions, draftToComponent, normalizedComponentsForSave, validateComponentsForSave } from '@/lib/beans'
 import { getToken } from '@/lib/auth'
 import type { Bean, BeanDraft } from '@/types'
@@ -64,7 +65,21 @@ export default function NewBeanPage() {
           ? { notes: flavorNotes, source: 'roaster', scale_max: 5, axes }
           : undefined,
       }
-      const res = await confirmBean(draft, undefined, token, 'form')
+      let res
+      try {
+        res = await confirmBean(draft, undefined, token, 'form')
+      } catch (err) {
+        // U1：同名豆卡 → 弹确认，选「仍要新建」则显式放行重发（同款新批次）；取消留在表单
+        if (err instanceof ApiError && err.code === 'bean_duplicate_name') {
+          const existing = typeof err.details?.existing_name === 'string' ? err.details.existing_name : '同名豆卡'
+          if (!window.confirm(`你已有一张同名豆卡「${existing}」，仍要新建一张吗？（同款新批次可以新建）`)) {
+            return
+          }
+          res = await confirmBean(draft, undefined, token, 'form', true)
+        } else {
+          throw err
+        }
+      }
       router.push(`/app/beans/${res.bean_id}`)
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败，请稍后重试。')

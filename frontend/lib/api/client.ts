@@ -16,6 +16,8 @@ export class ApiError extends Error {
     public readonly status: number,
     public readonly code: string,
     message: string,
+    // 后端 AppError 的 details（如同名拦截带回的 existing_bean_id），供调用方分支处理
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -95,8 +97,15 @@ export async function apiFetch<T>(
       })
       if (!res.ok) {
         const body = await res.json().catch(() => ({}))
-        const detail = (body.error ?? body.detail ?? body) as Record<string, string>
-        throw new ApiError(res.status, detail.code ?? 'api_error', detail.message ?? `HTTP ${res.status}`)
+        const detail = (body.error ?? body.detail ?? body) as Record<string, unknown>
+        throw new ApiError(
+          res.status,
+          typeof detail.code === 'string' ? detail.code : 'api_error',
+          typeof detail.message === 'string' ? detail.message : `HTTP ${res.status}`,
+          typeof detail.details === 'object' && detail.details !== null
+            ? detail.details as Record<string, unknown>
+            : undefined,
+        )
       }
       return (await res.json()) as T
     } catch (err) {

@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.tables import BrewRecord as BrewRecordORM
 from app.models.tables import PublicEntity as PublicEntityORM
 from app.models.tables import UserBeanCard as UserBeanCardORM
-from app.repositories.entities import entity_repository, normalize_name
+from app.repositories.entities import disambig_key, entity_repository, normalize_name
 from app.schemas.bean import (
     Bean,
     BeanDraft,
@@ -80,21 +80,43 @@ def _product_type(components: list) -> str:
     return "blend" if len(components) >= 2 else "single"
 
 
-def _component_key(comp: dict) -> tuple[str, str]:
-    origin = comp.get("origin_entity_id") or normalize_name(comp.get("origin_name") or "")
-    process = comp.get("process_entity_id") or normalize_name(comp.get("process_name") or "")
-    return (origin, process)
-
-
 def _same_bean_key(card: "UserBeanCardORM") -> tuple:
-    """「同一支豆」分组键:烘焙商 + 归一豆名 + 豆源集合(各豆源的产地/处理法,实体 id 优先)。
-    单豆=1 条豆源键、拼配=按豆源键排序的复合键 → 同款拼配自然归一,不同豆源不会误并。"""
-    sources = tuple(sorted(_component_key(c) for c in (card.bean_components or [])))
+    """「同一支豆」分组粗键:烘焙商(实体 id 优先) + 归一豆名。
+    豆源集合不进键——不同用户对同款豆的录入详略不同(单豆源 vs 拼配)是常态,
+    产地/处理法差异不该把同款豆拆成多张广场卡(生产实例:Bong Bong 两种录法);
+    同烘焙商同名但确属不同产品的罕见情况由 _split_by_product_entity 细分保护。"""
     return (
         card.roaster_entity_id or normalize_name(card.roaster_name or ""),
         normalize_name(card.name or ""),
-        sources,
     )
+
+
+def _split_by_product_entity(cards: list["UserBeanCardORM"]) -> list[list["UserBeanCardORM"]]:
+    """粗组内的产品实体细分:组内出现互不相同的非空 roaster_product_entity_id 时按实体拆桶
+    (同一烘焙商同名但明确是不同产品);未关联实体的成员单独一桶但不与已关联的强行合并——
+    产品实体覆盖率低,缺失不代表不同款,组内没有互异实体时保持一组。"""
+    entity_ids = {c.roaster_product_entity_id for c in cards if c.roaster_product_entity_id}
+    if len(entity_ids) <= 1:
+        return [cards]
+    buckets: dict[str, list[UserBeanCardORM]] = {}
+    for c in cards:
+        buckets.setdefault(c.roaster_product_entity_id or "", []).append(c)
+    return list(buckets.values())
+
+
+def _representative(members: list["UserBeanCardORM"]) -> "UserBeanCardORM":
+    """代表卡=组内信息最全的那张真实用户卡(豆源条数 > 有产品名 > 风味标签数 > 更早创建)。
+    不做字段级拼接合成——代表卡永远是某个用户真实录入的版本,不造没人录过的信息组合。"""
+    def completeness(m: UserBeanCardORM):
+        flavor = m.flavor or {}
+        notes = flavor.get("notes") if isinstance(flavor, dict) else None
+        return (
+            -len(m.bean_components or []),
+            0 if (m.roaster_product_name or "").strip() else 1,
+            -len(notes or []),
+            m.created_at,
+        )
+    return min(members, key=completeness)
 
 
 def _derive_top(card: "UserBeanCardORM") -> dict:
@@ -460,10 +482,9 @@ class BeanRepository:
         return beans, len(beans)
 
     def _build_square_group(self, members, stats, canon, rec) -> tuple[BeanSquareItem, object]:
-        """把「同豆」一组豆卡聚成一张广场条目:代表卡(组内最早)出结构化字段,
-        再覆盖人气/总冲煮数/均分/评论聚合。返回 (条目, 组内最新时间) 供排序。"""
-        members = sorted(members, key=lambda m: m.created_at)
-        rep = members[0]
+        """把「同豆」一组豆卡聚成一张广场条目:代表卡(组内信息最全者,见 _representative)
+        出结构化字段,再覆盖人气/总冲煮数/均分/评论聚合。返回 (条目, 组内最新时间) 供排序。"""
+        rep = _representative(members)
         item = self._to_square_item(rep, stats.get(rep.id, (None, 0)), rec, canon.get(rep.roaster_entity_id))
         item.owner_count = len({m.user_id for m in members})
         item.record_count = sum(stats.get(m.id, (None, 0))[1] for m in members)
@@ -528,10 +549,11 @@ class BeanRepository:
             groups.setdefault(_same_bean_key(card), []).append(card)
 
         built: list[tuple[BeanSquareItem, object]] = []
-        for members in groups.values():
-            rep = min(members, key=lambda m: m.created_at)
-            rec = await self._recommended_params(session, rep.recommended_record_id)
-            built.append(self._build_square_group(members, stats, canon, rec))
+        for coarse in groups.values():
+            for members in _split_by_product_entity(coarse):
+                rep = _representative(members)
+                rec = await self._recommended_params(session, rep.recommended_record_id)
+                built.append(self._build_square_group(members, stats, canon, rec))
 
         # 搜索 / 筛选在聚合结果上做,保证 owner_count 计全组、不被搜索词截断。
         if q:
@@ -556,10 +578,15 @@ class BeanRepository:
                 UserBeanCardORM.source_bean_card_id.is_(None),
             )
         )
-        members = [c for c in result.scalars().all() if _same_bean_key(c) == key] or [card]
+        coarse = [c for c in result.scalars().all() if _same_bean_key(c) == key] or [card]
+        # 与列表页一致:粗组内按产品实体细分,取目标卡所在的那一桶
+        members = next(
+            (bucket for bucket in _split_by_product_entity(coarse) if any(m.id == card.id for m in bucket)),
+            [card],
+        )
         stats = await self._stats(session, [m.id for m in members])
         canon = await self._roaster_canonicals(session, members)
-        rep = min(members, key=lambda m: m.created_at)
+        rep = _representative(members)
         rec = await self._recommended_params(session, rep.recommended_record_id)
         item, _ = self._build_square_group(members, stats, canon, rec)
         return item
@@ -715,6 +742,35 @@ class BeanRepository:
         card.status = "deleted"
         await session.flush()
         return True
+
+    async def find_active_duplicate(
+        self, session: AsyncSession, *, user_id: str, name: str, roaster_name: str | None = None
+    ) -> UserBeanCardORM | None:
+        """同一用户豆仓内的同名重复判定(建卡拦截用,口径与广场聚合一致:normalize_name)。
+
+        同名且烘焙商不冲突 → 返回已有卡;双方烘焙商都非空且确不同(如两家各有一支
+        「耶加雪菲」)→ 不算重复。烘焙商用 disambig_key 宽松比较(大小写/空格/标点差异
+        视为同一家);别名级差异(鱼眼咖啡 vs Fisheye Coffee)不识别,保守放行——
+        误放只是多一张卡,误拦会挡住合法录入。软删的卡不参与判定。
+        """
+        name_key = normalize_name(name or "")
+        if not name_key:
+            return None
+        result = await session.execute(
+            select(UserBeanCardORM).where(
+                UserBeanCardORM.user_id == user_id,
+                UserBeanCardORM.status == "active",
+            )
+        )
+        draft_roaster = disambig_key(roaster_name or "")
+        for card in result.scalars().all():
+            if normalize_name(card.name or "") != name_key:
+                continue
+            card_roaster = disambig_key(card.roaster_name or "")
+            if draft_roaster and card_roaster and draft_roaster != card_roaster:
+                continue  # 同名但不同烘焙商:不同的豆(U7)
+            return card
+        return None
 
     async def set_recommended_record(
         self, session: AsyncSession, *, user_id: str, bean_id: str, record_id: str

@@ -30,7 +30,7 @@ import {
   compressImage,
   mockSuggestions,
 } from '@/lib/api/chat'
-import { isQuotaExceeded } from '@/lib/api/client'
+import { ApiError, isQuotaExceeded } from '@/lib/api/client'
 import { QuotaNotice } from '@/components/QuotaNotice'
 import { ChatMarkdown } from '@/components/ChatMarkdown'
 import ImageLightbox from '@/components/ImageLightbox'
@@ -295,7 +295,22 @@ function ChatBeanDraft({
     setError('')
     try {
       const rawInput = typeof output.raw_input === 'string' ? output.raw_input : undefined
-      const res = await confirmBean(sanitizeBeanDraft(draft), rawInput, getToken(), beanDraftSource(result.type))
+      const source = beanDraftSource(result.type)
+      let res: Awaited<ReturnType<typeof confirmBean>>
+      try {
+        res = await confirmBean(sanitizeBeanDraft(draft), rawInput, getToken(), source)
+      } catch (err) {
+        // U2：同名豆卡 → 弹确认，用户选「仍要新建」则显式放行重发（同款新批次）
+        if (err instanceof ApiError && err.code === 'bean_duplicate_name') {
+          const existing = typeof err.details?.existing_name === 'string' ? err.details.existing_name : '同名豆卡'
+          if (!window.confirm(`你已有一张同名豆卡「${existing}」，仍要新建一张吗？（同款新批次可以新建）`)) {
+            return
+          }
+          res = await confirmBean(sanitizeBeanDraft(draft), rawInput, getToken(), source, true)
+        } else {
+          throw err
+        }
+      }
       await onPatch({ saved_bean_id: res.bean_id }, '已保存到豆仓。')
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败，请稍后重试。')
@@ -592,9 +607,19 @@ function ChatBrewDraft({
               varietal_names: typeof baseDraft.varietal === 'string' ? [baseDraft.varietal] : [],
             }],
           }
-          const created = await confirmBean(sanitizeBeanDraft(draftBean), rawInput, token)
-          beanCardId = created.bean_id
-          createdBeanId = created.bean_id
+          try {
+            const created = await confirmBean(sanitizeBeanDraft(draftBean), rawInput, token)
+            beanCardId = created.bean_id
+            createdBeanId = created.bean_id
+          } catch (err) {
+            // U4：撞同名已有卡 → 静默复用它继续记录（用户目的是记冲煮，不为建卡打断）
+            if (err instanceof ApiError && err.code === 'bean_duplicate_name'
+              && typeof err.details?.existing_bean_id === 'string') {
+              beanCardId = err.details.existing_bean_id
+            } else {
+              throw err
+            }
+          }
         }
       }
 

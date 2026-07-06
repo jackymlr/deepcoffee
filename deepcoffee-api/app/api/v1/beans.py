@@ -234,6 +234,23 @@ async def confirm_bean(
     session: AsyncSession = Depends(get_session),
 ) -> BeanConfirmResponse:
     _validate_required_bean_fields(payload)
+    # 同名拦截（防重复建档的最终防线，所有建卡入口都汇到这里）：同一用户豆仓内
+    # 同名且烘焙商不冲突的豆默认拒绝；allow_duplicate 显式放行（同款新批次是真实需求）。
+    # 前端各入口的同名预检只是体验优化，这里才是兜底。
+    if not payload.allow_duplicate:
+        dup = await bean_repository.find_active_duplicate(
+            session,
+            user_id=user.id,
+            name=(payload.draft.name or payload.draft.roaster_product_name or ""),
+            roaster_name=payload.draft.roaster_name,
+        )
+        if dup is not None:
+            raise AppError(
+                409,
+                "bean_duplicate_name",
+                f"你已有一张同名豆卡「{dup.name}」。",
+                details={"existing_bean_id": dup.id, "existing_name": dup.name},
+            )
     trace_id = f"bean_confirm_{uuid4().hex[:12]}"
     await profile_repository.get_or_create(session, user.id, user.email)
     bean_id = await bean_repository.create(

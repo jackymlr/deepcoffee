@@ -2,11 +2,16 @@ import type { Bean, BeanComponent, BeanRecommendedParams, BrewEvaluation } from 
 import type { ComboOption } from '@/components/Combobox'
 import type { BeanEntityCatalog, EntityCatalogItem } from '@/lib/api/beans'
 
-// 豆名精确匹配（去首尾空格）。聊天草稿卡、Instant 自动确认等多处共用——
-// 匹配规则（大小写/别名）以后要变，只改这一处。
+// 与后端 normalize_name 对齐的归一（NFKC + 小写 + 压缩空白），豆名匹配的统一口径
+function normalizeBeanName(value: string): string {
+  return value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')
+}
+
+// 豆名归一匹配。聊天草稿卡、Instant 自动确认等多处共用——
+// 匹配规则以后要变，只改这一处（口径与后端 find_active_duplicate / 广场聚合一致）。
 export function findBeanByName<T extends { name: string }>(beans: T[], name: string): T | undefined {
-  const target = name.trim()
-  return target ? beans.find(b => b.name.trim() === target) : undefined
+  const target = normalizeBeanName(name)
+  return target ? beans.find(b => normalizeBeanName(b.name) === target) : undefined
 }
 
 // ISO 时间串 → MM/DD 短日期（引用胶囊/列表 meta 用；与后端 strftime('%m/%d') 同格式约定）

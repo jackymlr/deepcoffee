@@ -22,7 +22,7 @@ from app.models.tables import UserEquipmentItem
 from app.repositories.beans import bean_repository
 from app.repositories.brews import brew_record_repository
 from app.repositories.coffea_sessions import coffea_session_repository
-from app.repositories.entities import disambig_key
+from app.repositories.entities import disambig_key, normalize_name
 from app.repositories.equipment import equipment_repository
 from app.repositories.knowledge_grants import knowledge_grant_repository
 from app.repositories.profiles import profile_repository
@@ -383,7 +383,16 @@ async def _autosave_bean_card(
                 "请在下面的草稿卡里确认后再保存。"
             )
             continue
-        if any(b.name.strip() == name for b in existing_beans):
+        # 同名判定口径与 /beans/confirm 的拦截一致（normalize 归一名 + 烘焙商 disambig 宽松比较），
+        # 不同烘焙商的同名豆不算重复。
+        name_key = normalize_name(name)
+        draft_roaster = disambig_key(draft.roaster_name or "")
+        duplicate = any(
+            normalize_name(b.name or "") == name_key
+            and not (draft_roaster and disambig_key(b.roaster or "") and disambig_key(b.roaster or "") != draft_roaster)
+            for b in existing_beans
+        )
+        if duplicate:
             output["auto_save_eligible"] = False
             result.message = (
                 f"我从图片里识别到：{summary}。你的豆仓里已有同名豆子，"
