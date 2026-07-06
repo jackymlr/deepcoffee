@@ -63,6 +63,8 @@ def _seed_equipment(user_id: str, dripper: str = "V60", grinder: str = "Comandan
 
 
 def _confirm_bean(client: TestClient, name: str = "千峰庄园 瑰夏 日晒", headers: dict[str, str] = HEADERS) -> str:
+    # 测试基建:同一用户跨测试用默认名反复建卡,带 allow_duplicate 豁免同名拦截
+    # (拦截行为本身由 test_confirm_duplicate_* 专门覆盖)。
     resp = client.post(
         "/v1/beans/confirm",
         headers=headers,
@@ -73,7 +75,8 @@ def _confirm_bean(client: TestClient, name: str = "千峰庄园 瑰夏 日晒", 
                 "bean_components": [
                     {"origin_name": "巴拿马", "process_name": "日晒", "varietal_names": ["瑰夏"]}
                 ],
-            }
+            },
+            "allow_duplicate": True,
         },
     )
     assert resp.status_code == 200, resp.text
@@ -591,3 +594,82 @@ def test_blend_bean_update_validates_components_not_derived_top_fields() -> None
     )
     assert partial_source.status_code == 422
     assert "bean_components.0.process_name" in partial_source.json()["error"]["details"]["fields"]
+
+
+def test_confirm_duplicate_name_blocked_with_allow_duplicate_escape() -> None:
+    client = TestClient(create_app())
+    h = _headers("dup-guard-1", "dup1@example.com")
+
+    def _payload(name: str, roaster: str, allow: bool = False) -> dict:
+        return {
+            "draft": {
+                "name": name,
+                "roaster_name": roaster,
+                "bean_components": [{"origin_name": "巴拿马", "process_name": "日晒"}],
+            },
+            "allow_duplicate": allow,
+        }
+
+    first = client.post("/v1/beans/confirm", headers=h, json=_payload("防重测试豆", "千峰"))
+    assert first.status_code == 200, first.text
+    first_id = first.json()["bean_id"]
+
+    # U1/U2:同名同烘焙商 → 409,details 带已有卡信息(前端确认弹窗/静默复用要用)
+    dup = client.post("/v1/beans/confirm", headers=h, json=_payload("防重测试豆", "千峰"))
+    assert dup.status_code == 409, dup.text
+    err = dup.json()["error"]
+    assert err["code"] == "bean_duplicate_name"
+    assert err["details"]["existing_bean_id"] == first_id
+    assert err["details"]["existing_name"] == "防重测试豆"
+
+    # 归一化口径:大小写/空格差异同样拦(与广场聚合一致)
+    fuzzy = client.post("/v1/beans/confirm", headers=h, json=_payload("防重测试豆 ", "千 峰"))
+    assert fuzzy.status_code == 409, fuzzy.text
+
+    # U7:同名但不同烘焙商 → 不同的豆,放行
+    other_roaster = client.post("/v1/beans/confirm", headers=h, json=_payload("防重测试豆", "灯塔"))
+    assert other_roaster.status_code == 200, other_roaster.text
+
+    # U8:显式放行 → 建出第二张(同款新批次)
+    allowed = client.post("/v1/beans/confirm", headers=h, json=_payload("防重测试豆", "千峰", allow=True))
+    assert allowed.status_code == 200, allowed.text
+
+    # 软删后同名不再拦
+    assert client.delete(f"/v1/beans/{first_id}", headers=h).status_code == 200
+    h2 = _headers("dup-guard-2", "dup2@example.com")
+    fresh = client.post("/v1/beans/confirm", headers=h2, json=_payload("防重测试豆", "千峰"))
+    assert fresh.status_code == 200, fresh.text  # 跨用户从不互相拦
+
+
+def test_square_groups_same_bean_despite_different_components_and_picks_fullest_rep() -> None:
+    # V1/V4(Bong Bong 案例):同烘焙商同名、豆源录法不同(拼配 vs 单豆)→ 聚为一张,
+    # 代表卡=信息更全的拼配版;两人的评分/评论都聚合。
+    client = TestClient(create_app())
+    a = _headers("sq-fuzzy-a", "fa@example.com")
+    b = _headers("sq-fuzzy-b", "fb@example.com")
+    viewer = _headers("sq-fuzzy-v", "fv@example.com")
+
+    full = client.post("/v1/beans/confirm", headers=a, json={"draft": {
+        "name": "模糊聚合豆", "roaster_name": "聚合烘焙", "roaster_product_name": "F999",
+        "flavor": {"notes": ["乌梅", "提子干"]},
+        "bean_components": [
+            {"origin_name": "巴拿马", "process_name": "水洗", "varietal_names": ["瑰夏"]},
+            {"origin_name": "埃塞俄比亚", "process_name": "日晒", "varietal_names": ["原生种"]},
+        ],
+    }})
+    assert full.status_code == 200, full.text
+    slim = client.post("/v1/beans/confirm", headers=b, json={"draft": {
+        "name": "模糊聚合豆", "roaster_name": "聚合烘焙",
+        "bean_components": [{"origin_name": "巴拿马", "process_name": "水洗", "varietal_names": ["帕卡马拉"]}],
+    }})
+    assert slim.status_code == 200, slim.text
+
+    assert client.get("/v1/me", headers=viewer).status_code == 200
+    _set_plan("sq-fuzzy-v", "pro")
+    items = client.get("/v1/beans/square", headers=viewer).json()["items"]
+    same = [i for i in items if i["name"] == "模糊聚合豆"]
+    assert len(same) == 1, "豆源录法不同的同款应聚为一张"
+    item = same[0]
+    assert item["owner_count"] == 2
+    assert item["bean_id"] == full.json()["bean_id"], "代表卡应为信息更全的拼配版"
+    assert item["bean_product_type"] == "blend"

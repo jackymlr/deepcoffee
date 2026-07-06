@@ -320,17 +320,25 @@ export async function parseBeanInput(input: string, token?: string | null): Prom
 }
 
 // POST /v1/beans/confirm
+// 同名豆默认被后端 409（code=bean_duplicate_name，details 带 existing_bean_id/existing_name）；
+// allowDuplicate=true 显式放行（用户在确认弹窗里选了「仍要新建」，如同款新批次）。
 export async function confirmBean(
   draft: BeanDraft,
   rawInput?: string,
   token?: string | null,
   sourceType: string = 'text',
+  allowDuplicate: boolean = false,
 ): Promise<BeanConfirmResponse> {
   if (isApiEnabled) {
     return apiFetch<BeanConfirmResponse>('/beans/confirm', {
       method: 'POST',
       token,
-      body: JSON.stringify({ draft, source_type: sourceType, raw_input: rawInput }),
+      body: JSON.stringify({
+        draft,
+        source_type: sourceType,
+        raw_input: rawInput,
+        ...(allowDuplicate ? { allow_duplicate: true } : {}),
+      }),
     })
   }
   return {

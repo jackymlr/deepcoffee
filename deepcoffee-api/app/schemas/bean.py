@@ -90,6 +90,8 @@ class BeanConfirmRequest(BaseModel):
     draft: BeanDraft
     source_type: str = "text"
     raw_input: str | None = Field(default=None, max_length=4000)
+    # 同名拦截的显式放行：用户在「已有同名豆卡」确认弹窗里选择仍要新建（如同款新批次）
+    allow_duplicate: bool = False
 
 
 class BeanConfirmResponse(BaseModel):
